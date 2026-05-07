@@ -50,10 +50,9 @@ output/
 checkpoints
 checkpoints/
 work_dirs*/
+/root/autodl-tmp/video-SALMONN-2/video-SALMONN-2/checkpoints/
 
-# evaluation folder
-/eval
-/eval*
+
 
 # pretrained weights
 pretrained/

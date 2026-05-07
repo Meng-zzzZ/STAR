@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python *)",
+      "Bash(conda run *)",
+      "Bash(python3 *)",
+      "WebSearch",
+      "Bash(curl -s *)",
+      "WebFetch(domain:scholar.google.com)",
+      "WebFetch(domain:arxiv.org)"
+    ]
+  }
+}
