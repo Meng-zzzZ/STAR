@@ -1,126 +1,126 @@
-# STAR Experiments Analysis — 4-Panel Figure Explained
+# STAR 实验四图解析 —— star_experiments.png 详解
 
-## Overview
+## 概述
 
-This document explains the four experiments shown in `star_experiments.png`, which guided the design of the STAR (Spatio-Temporal Attention Reduction) merge+recovery schedule.
+本文档详细解释 `star_experiments.png` 四图实验中每个实验的做法、意义，以及它们如何指导 STAR（Spatio-Temporal Attention Reduction）剪枝+恢复策略的设计。
 
-**Paper foundation**: *"Lifting the Veil on Visual Information Flow in MLLMs"*
-- **H1 (shallow layers)**: text tokens actively *read* visual tokens — cross-modal interaction dominates
-- **H2 (deep layers)**: visual tokens consolidate among themselves — intra-modal interaction dominates
-- **Transition**: the modality switch zone where attention patterns reorganize
-
----
-
-## Panel 1: Experiment A — Intra-Frame Token Redundancy
-
-### What it measures
-Pairwise cosine similarity of visual tokens *within the same frame* at each decoder layer.
-
-### Method
-1. For each video sample, extract hidden states after each decoder layer
-2. Group visual tokens by their temporal position (same frame)
-3. Compute cosine similarity between random pairs of tokens within the same frame
-4. Average across samples; report mean and 95th percentile
-
-### Interpretation
-- **High redundancy** = tokens within a frame are very similar → safe to merge
-- **Low redundancy** = tokens carry diverse information → merging risks losing detail
-- The **peaks** in this curve indicate layers where visual tokens have become most redundant
-
-### Key finding
-The first merge candidate (L5) was identified as a local peak in redundancy, though it sits in the **H1 reading zone** where text is still actively extracting visual information. This makes it **DANGEROUS** without recovery.
+**理论基础**：论文 *"Lifting the Veil on Visual Information Flow in MLLMs"*
+- **H1（浅层）**：文本token主动"阅读"视觉token —— 跨模态交互主导
+- **H2（深层）**：视觉token在内部相互整合 —— 模态内交互主导
+- **Transition（过渡区）**：模态切换区域，注意力模式发生重组
 
 ---
 
-## Panel 2: Experiment B — Cross-modal vs Intra-modal Attention (H1/H2)
+## 图1：实验A —— 帧内Token冗余度
 
-### What it measures
-Two attention concentration metrics per layer:
-- **Cross-modal (text→visual)**: how concentrated text tokens' attention is on visual tokens
-- **Intra-modal (visual→visual)**: how concentrated visual tokens' attention is on other visual tokens within the same frame
+### 测什么
+测量每一层decoder中，**同一帧内视觉token之间的余弦相似度**。
 
-### Method
-1. **Cross-modal**: Project text-token queries and visual-token keys, compute attention scores, measure top-5% concentration ratio
-2. **Intra-modal**: For sampled frames, project visual-token queries and keys, compute intra-frame attention, measure top-5% concentration
-3. Also compute **text→visual saturation** (how close to maximum concentration)
+### 做法
+1. 对每个视频样本，逐层提取decoder的hidden states
+2. 按时间位置（temporal position）将视觉token分组（同一帧的token归为一组）
+3. 在每组内随机采样token对，计算它们的余弦相似度
+4. 跨样本取平均，报告均值和95分位数
 
-### Interpretation
-- **H1 zone** (left): text→visual is high and increasing → text is actively reading visual info
-- **H2 zone** (right): visual→visual is high and stable → visual tokens consolidate among themselves
-- The **saturation curve** (black dotted line) shows when text has "found" the visual information it needs
+### 意义
+- **高冗余** = 同一帧内的token非常相似 → 可以安全合并
+- **低冗余** = token携带多样化信息 → 合并会丢失细节
+- 曲线的**峰值点**表示视觉token在该层变得最冗余
 
-### Key finding
-The saturation knee (where text→vis growth slows below 15% of max gradient) marks the boundary between H1 and H2. Layers before the knee are in the reading zone; layers after are in consolidation.
-
----
-
-## Panel 3: Experiment D — Layer-to-Layer Attention Pattern Shift
-
-### What it measures
-Jensen-Shannon (JS) divergence of text→visual attention distributions between consecutive layers.
-
-### Method
-1. Compute text→visual attention distribution at each layer
-2. Calculate JS divergence between layer *L* and layer *L+1*
-3. High JS divergence = attention pattern is reorganizing significantly
-
-### Interpretation
-- **High JS divergence** = model is reorganizing its visual focus → critical transformation point
-- **Low JS divergence** = attention pattern is stable
-- Recovery checks should be placed **after** high-JS-divergence transitions
-
-### Key finding
-The most significant transitions occur around L5→L6 and L24→L25. The recovery check at L7 (after the L5 merge) is placed to catch any degradation caused by the early merge.
+### 关键发现
+第一个合并候选点 L5 被识别为冗余度的局部峰值，但它位于 **H1阅读区**（文本仍在主动提取视觉信息）。这意味着在此处合并是**危险的**，必须有恢复机制。
 
 ---
 
-## Panel 4: Combined Zone-Aware Safety Assessment
+## 图2：实验B —— 跨模态 vs 模态内注意力（H1/H2分区）
 
-### What it measures
-A composite safety score per layer that considers:
-- Text→visual saturation (progress of reading)
-- Token redundancy (Experiment A)
-- Intra-modal consolidation (Experiment B)
-- Gradient of attention change (rate of reorganization)
+### 测什么
+每层两个注意力集中度指标：
+- **跨模态（text→visual）**：文本token对视觉token的注意力集中程度
+- **模态内（visual→visual）**：视觉token对同帧其他视觉token的注意力集中程度
 
-### Method
-1. Normalize each metric to [0, 1]
-2. Apply zone-specific weighting:
-   - **H1 Reading**: 60% saturation + 20% redundancy + 20% stability
-   - **H2 Consolidation**: 50% redundancy + 30% intra-modal + 20% saturation
-   - **Transition**: linear blend between H1 and H2 weights
-3. Mark recommended merge points with risk level (SAFE / MODERATE / DANGEROUS)
+### 做法
+1. **跨模态**：投影文本token的query和视觉token的key，计算注意力分数，测量top-5%集中比例
+2. **模态内**：对采样帧，投影视觉token的query和key，计算帧内注意力，测量top-5%集中比例
+3. 同时计算 **text→visual饱和度**（接近最大集中度的程度）
 
-### Interpretation
-- **SAFE** (green): high redundancy + stable attention → aggressive merge (θ=0.88)
-- **MODERATE** (orange): moderate redundancy + some risk → moderate merge (θ=0.72-0.82)
-- **DANGEROUS** (red): low saturation + active reading → conservative merge (θ=0.60) with recovery
+### 意义
+- **H1区（左侧）**：text→visual高且上升 → 文本正在主动阅读视觉信息
+- **H2区（右侧）**：visual→visual高且稳定 → 视觉token在内部整合
+- **饱和度曲线**（黑色虚线）：显示文本"找到"视觉信息的进度
+
+### 关键发现
+饱和度拐点（text→vis增长放缓至最大梯度的15%以下）标志着H1和H2的分界。拐点之前的层属于阅读区，之后的层属于整合区。
 
 ---
 
-## Recommended Schedule (Derived from Experiments)
+## 图3：实验D —— 层间注意力模式偏移
 
-| AP | Merge Layer | Zone | Risk | θ | Check Layer | Features |
+### 测什么
+相邻两层之间，text→visual注意力分布的 **Jensen-Shannon（JS）散度**。
+
+### 做法
+1. 计算每层text→visual的注意力分布
+2. 计算相邻层 *L* 和 *L+1* 之间的JS散度
+3. JS散度高 = 注意力模式发生显著重组
+
+### 意义
+- **高JS散度** = 模型正在重新组织视觉焦点 → 关键变换点
+- **低JS散度** = 注意力模式稳定
+- 恢复检查点应放在**高JS散度过渡之后**
+
+### 关键发现
+最显著的过渡发生在 L5→L6 和 L24→L25 附近。L7的恢复检查点（在L5合并之后）正是为了捕捉早期合并可能导致的注意力退化。
+
+---
+
+## 图4：综合 —— 分区感知安全评估
+
+### 测什么
+每层综合安全分数，考虑：
+- Text→visual饱和度（阅读进度）
+- Token冗余度（实验A）
+- 模态内整合度（实验B）
+- 注意力变化梯度（重组速率）
+
+### 做法
+1. 将各指标归一化到 [0, 1]
+2. 应用分区特定的权重：
+   - **H1阅读区**：60%饱和度 + 20%冗余度 + 20%稳定性
+   - **H2整合区**：50%冗余度 + 30%模态内 + 20%饱和度
+   - **过渡区**：H1和H2权重线性混合
+3. 标记推荐合并点及其风险等级
+
+### 意义
+- **SAFE（绿色）**：高冗余 + 稳定注意力 → 激进合并（θ=0.88）
+- **MODERATE（橙色）**：中等冗余 + 一定风险 → 适度合并（θ=0.72-0.82）
+- **DANGEROUS（红色）**：低饱和度 + 活跃阅读 → 保守合并（θ=0.60）+ 恢复机制
+
+---
+
+## 实验推导的推荐策略
+
+| AP | 合并层 | 分区 | 风险 | θ | 检查层 | 机制 |
 |---|---|---|---|---|---|---|
-| 1 | L5 | H1_reading | DANGEROUS | 0.60 | L7 | TASC + Recovery |
-| 2 | L18 | H2_consolidation | SAFE | 0.88 | L25 | None |
-| 3 | L26 | H2_consolidation | SAFE | 0.88 | L27 | None |
+| 1 | L5 | H1阅读 | DANGEROUS | 0.60 | L7 | TASC + Recovery |
+| 2 | L18 | H2整合 | SAFE | 0.88 | L25 | 无 |
+| 3 | L26 | H2整合 | SAFE | 0.88 | L27 | 无 |
 
-### Rationale
-- **L5**: High redundancy but text is still reading → conservative θ=0.60, with TASC check at L7 to recover if attention diverges
-- **L18**: Deep in consolidation zone, text has finished reading → aggressive θ=0.88, no recovery needed
-- **L26**: Same as L18, near end of network → aggressive θ=0.88, minimal risk
+### 设计逻辑
+- **L5**：冗余度高但文本仍在阅读 → 保守θ=0.60，L7做TASC检查，注意力发散时恢复
+- **L18**：已进入整合区，文本阅读完毕 → 激进θ=0.88，无需恢复
+- **L26**：同L18，接近网络末端 → 激进θ=0.88，风险极低
 
 ---
 
-## Current Implementation (Tuned)
+## 实际调优后的策略
 
-After empirical tuning on the benchmark:
+经过benchmark上的经验调优：
 
-| Layer | θ | Zone | Recovery |
+| 层 | θ | 分区 | 恢复 |
 |---|---|---|---|
-| L5 | 0.40 | H1_reading | Yes (L7 check) |
-| L18 | 0.50 | H2_consolidation | No |
-| L26 | 0.55 | H2_consolidation | No |
+| L5 | 0.40 | H1阅读 | 是（L7检查） |
+| L18 | 0.50 | H2整合 | 否 |
+| L26 | 0.55 | H2整合 | 否 |
 
-The tuned θ values are **lower** than the experiment-derived recommendations (0.40 vs 0.60 at L5, 0.50 vs 0.88 at L18, 0.55 vs 0.88 at L26). This reflects a quality-first approach: preserving more tokens to maintain caption quality while still achieving ~98% FLOPs compression.
+调优后的θ值**低于**实验推导值（L5: 0.40 vs 0.60，L18: 0.50 vs 0.88，L26: 0.55 vs 0.88）。这反映了**质量优先**的策略：保留更多token以维持caption质量，同时仍实现约98%的FLOPs压缩。
