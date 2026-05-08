@@ -4,20 +4,20 @@
 
 STAR Merge+Recovery — N-Sample Evaluation
 ==========================================
-Compares baseline (no merge) vs STAR (merge L5/L18/L26 + recovery at L7).
-Outputs: STAR/outputs/eval_results.json, STAR/outputs/eval.log
+Compares baseline (no merge) vs STAR (merge + recovery) on the same videos.
+Outputs:
+  STAR/outputs/eval_results.json  — captions + pruning stats + summary
+  STAR/outputs/eval.log           — full inference log
 """
 
 import os
 import sys
 import json
-import re
 import time
 import argparse
 
 import torch
 
-# Ensure STAR/ is on sys.path for star/ package imports
 STAR_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if STAR_DIR not in sys.path:
     sys.path.insert(0, STAR_DIR)
@@ -32,17 +32,15 @@ from star import (
 
 DATA_DIR = "/root/autodl-tmp/VideoLLaMA2/data/video-SALMONN_2_testset"
 OUTPUT_DIR = os.path.join(STAR_DIR, "outputs")
+EVENTS_PATH = os.path.join(DATA_DIR, "video_salmonn2_test.json")
 
+
+# ═══════════════════════════════════════════════════════════════
+# Inference
+# ═══════════════════════════════════════════════════════════════
 
 @torch.no_grad()
 def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="baseline"):
-    """Run inference on one sample.
-
-    Args:
-        mode: "baseline" or "star"
-    Returns:
-        dict with {output_text, num_visual_tokens, time_ms, tasc_score, ...}
-    """
     from star.utils import reduce_repeated_words
 
     video_name = sample["video"]
@@ -63,11 +61,7 @@ def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="base
     else:
         input_ids_tensor = input_ids
 
-    # Count visual tokens
-    if input_ids_tensor is not None:
-        n_vis = (input_ids_tensor == VIDEO_TOKEN_ID).sum().item()
-    else:
-        n_vis = 0
+    n_vis = (input_ids_tensor == VIDEO_TOKEN_ID).sum().item() if input_ids_tensor is not None else 0
 
     if mode == "star":
         state = get_star_state()
@@ -82,11 +76,7 @@ def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="base
 
     try:
         with torch.no_grad():
-            outputs = model.generate(
-                **inputs_gpu,
-                max_new_tokens=1024,
-                do_sample=False,
-            )
+            outputs = model.generate(**inputs_gpu, max_new_tokens=1024, do_sample=False)
     except Exception as e:
         log.error(f"[{sample_idx}] Generation failed: {e}")
         import traceback
@@ -94,13 +84,12 @@ def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="base
         torch.cuda.empty_cache()
         return None
 
-    t_elapsed = (time.time() - t_start) * 1000  # ms
+    t_elapsed = (time.time() - t_start) * 1000
 
     prompt_len = input_ids_tensor.shape[1]
     output_trimmed = outputs[0, prompt_len:]
     output_text = tokenizer.decode(output_trimmed, skip_special_tokens=True,
                                    clean_up_tokenization_spaces=False)
-
     output_text = reduce_repeated_words(output_text)
     if "<|im_end|>" in output_text:
         output_text = output_text.replace("<|im_end|>", "")
@@ -110,8 +99,8 @@ def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="base
         "video": video_name,
         "mode": mode,
         "num_visual_tokens": n_vis,
-        "num_output_tokens": len(output_trimmed),
-        "time_ms": t_elapsed,
+        "num_output_tokens": int(len(output_trimmed)),
+        "time_ms": round(t_elapsed),
         "output_text": output_text,
     }
 
@@ -119,12 +108,145 @@ def run_inference(model, tokenizer, dataset, sample, sample_idx, log, mode="base
         state = get_star_state()
         result["tasc_score"] = state.tasc_score
         result["tasc_triggered"] = state.tasc_triggered
-        result["merge_stats"] = dict(state.merge_stats)
+        result["merge_stats"] = {str(k): v for k, v in state.merge_stats.items()}
         state.reset()
         torch.cuda.empty_cache()
 
     return result
 
+
+# ═══════════════════════════════════════════════════════════════
+# Output formatting
+# ═══════════════════════════════════════════════════════════════
+
+def build_captions_output(baseline_results, star_results, events_map, test_data):
+    """Build the captions JSON: side-by-side baseline/STAR with pruning stats."""
+    n = min(len(baseline_results), len(star_results))
+    captions = []
+
+    for i in range(n):
+        bl = baseline_results[i]
+        st = star_results[i]
+        video = bl["video"]
+
+        ref_events = events_map.get(video) or events_map.get(os.path.basename(video)) or []
+        prompt = test_data[i]["conversations"][0]["value"].replace("<image>", "<video>")
+
+        # Pruning trace per layer
+        pruning_trace = {}
+        cumul_ret = 1.0
+        cumul_vis = bl["num_visual_tokens"]
+        for layer_key in sorted(st.get("merge_stats", {}).keys(), key=int):
+            s = st["merge_stats"][layer_key]
+            layer_ret = s["n_kept"] / s["n_vis"] if s["n_vis"] else 1.0
+            cumul_vis = s["n_kept"]
+            cumul_ret *= layer_ret
+            pruning_trace[layer_key] = {
+                "theta": round(s["theta"], 4),
+                "n_vis_in": int(s["n_vis"]),
+                "n_kept": int(s["n_kept"]),
+                "n_pruned": int(s["n_pruned"]),
+                "retention": round(layer_ret, 4),
+            }
+
+        captions.append({
+            "video": video,
+            "prompt": prompt,
+            "ground_truth_events": ref_events,
+            "baseline": {
+                "output_text": bl["output_text"],
+                "num_output_tokens": bl["num_output_tokens"],
+                "time_ms": bl["time_ms"],
+                "num_visual_tokens": bl["num_visual_tokens"],
+            },
+            "star": {
+                "output_text": st["output_text"],
+                "num_output_tokens": st["num_output_tokens"],
+                "time_ms": st["time_ms"],
+                "num_visual_tokens_initial": st.get("num_visual_tokens", 0),
+                "tasc_score": st.get("tasc_score"),
+                "tasc_triggered": st.get("tasc_triggered", False),
+                "recovery_applied": st.get("tasc_triggered", False),
+                "pruning_trace": pruning_trace,
+                "cumulative_token_retention": round(cumul_ret, 4),
+                "flops_compression_pct": round((1.0 - cumul_ret ** 2) * 100, 2),
+            },
+        })
+
+    return captions
+
+
+def build_summary(baseline_results, star_results, n):
+    """Build summary with compression and recovery stats."""
+    avg_bl_tok = sum(r["num_output_tokens"] for r in baseline_results[:n]) / n
+    avg_st_tok = sum(r["num_output_tokens"] for r in star_results[:n]) / n
+    avg_bl_time = sum(r["time_ms"] for r in baseline_results[:n]) / n
+    avg_st_time = sum(r["time_ms"] for r in star_results[:n]) / n
+
+    tasc_scores = [r["tasc_score"] for r in star_results[:n] if r.get("tasc_score") is not None]
+    tasc_triggered = sum(1 for r in star_results[:n] if r.get("tasc_triggered"))
+
+    # Aggregate per-layer pruning stats
+    layer_stats = {}
+    for r in star_results[:n]:
+        for layer_key, s in r.get("merge_stats", {}).items():
+            if layer_key not in layer_stats:
+                layer_stats[layer_key] = {"n_vis_total": 0, "n_kept_total": 0,
+                                          "n_pruned_total": 0, "theta": s["theta"]}
+            layer_stats[layer_key]["n_vis_total"] += s["n_vis"]
+            layer_stats[layer_key]["n_kept_total"] += s["n_kept"]
+            layer_stats[layer_key]["n_pruned_total"] += s["n_pruned"]
+
+    per_layer = {}
+    cumul_ret = 1.0
+    for layer_key in sorted(layer_stats.keys(), key=int):
+        s = layer_stats[layer_key]
+        avg_ret = s["n_kept_total"] / s["n_vis_total"] if s["n_vis_total"] else 1.0
+        cumul_ret *= avg_ret
+        per_layer[layer_key] = {
+            "theta": round(s["theta"], 4),
+            "avg_vis_in": round(s["n_vis_total"] / n, 1),
+            "avg_kept": round(s["n_kept_total"] / n, 1),
+            "avg_pruned": round(s["n_pruned_total"] / n, 1),
+            "avg_retention": round(avg_ret, 4),
+            "flops_saved_pct": round((1.0 - avg_ret ** 2) * 100, 2),
+        }
+
+    cumul_flops = round((1.0 - cumul_ret ** 2) * 100, 2)
+
+    return {
+        "n_samples": n,
+        "inference": {
+            "avg_baseline_tokens": round(avg_bl_tok, 1),
+            "avg_star_tokens": round(avg_st_tok, 1),
+            "delta_tokens": round(avg_st_tok - avg_bl_tok, 1),
+            "avg_baseline_time_ms": round(avg_bl_time, 1),
+            "avg_star_time_ms": round(avg_st_time, 1),
+            "delta_time_ms": round(avg_st_time - avg_bl_time, 1),
+            "speedup_pct": round((1.0 - avg_st_time / avg_bl_time) * 100, 1) if avg_bl_time > 0 else None,
+        },
+        "recovery": {
+            "enabled": True,
+            "layer": RECOVERY_LAYER,
+            "tasc_threshold": TASC_THRESHOLD,
+            "blend_alpha": RECOVERY_BLEND_ALPHA,
+            "triggered_count": tasc_triggered,
+            "triggered_rate": round(tasc_triggered / n, 4) if n > 0 else 0,
+            "avg_tasc_score": round(sum(tasc_scores) / len(tasc_scores), 4) if tasc_scores else None,
+            "min_tasc_score": round(min(tasc_scores), 4) if tasc_scores else None,
+            "max_tasc_score": round(max(tasc_scores), 4) if tasc_scores else None,
+        },
+        "compression": {
+            "cumulative_token_retention": round(cumul_ret, 4),
+            "cumulative_flops_compression_pct": cumul_flops,
+            "per_layer": per_layer,
+        },
+    }
+
+
+# ═══════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════
 
 def main():
     parser = argparse.ArgumentParser()
@@ -138,13 +260,22 @@ def main():
     log.info(f"STAR Merge+Recovery Evaluation — {args.n_samples} samples")
     log.info(f"{'='*60}")
     log.info(f"Merge schedule: {json.dumps(MERGE_SCHEDULE, indent=2)}")
-    log.info(f"Recovery layer: L{RECOVERY_LAYER} (TASC threshold={TASC_THRESHOLD})")
-    log.info(f"Recovery blend α: {RECOVERY_BLEND_ALPHA}")
+    log.info(f"Recovery: L{RECOVERY_LAYER} (TASC θ={TASC_THRESHOLD}, α={RECOVERY_BLEND_ALPHA})")
     log.info(f"")
 
-    # Load model + data
+    # Load model + data + events
     model, tokenizer, dataset, test_data = load_model_and_data(n_samples=args.n_samples)
     test_data = test_data[:args.n_samples]
+
+    with open(EVENTS_PATH) as f:
+        events_list = json.load(f)
+    events_map = {}
+    for item in events_list:
+        key = item["video"]
+        events_map[key] = item.get("events", [])
+        basename = os.path.basename(key)
+        if basename not in events_map:
+            events_map[basename] = item.get("events", [])
 
     # ─── Phase 1: Baseline ───
     log.info(f"\n{'─'*50}")
@@ -158,10 +289,8 @@ def main():
         if result:
             baseline_results.append(result)
             log.info(f"    Visual tokens: {result['num_visual_tokens']}")
-            log.info(f"    Time: {result['time_ms']:.0f}ms")
-            log.info(f"    Output tokens: {result['num_output_tokens']}")
-            preview = result['output_text'][:200].replace('\n', '\\n')
-            log.info(f"    Output: {preview}...")
+            log.info(f"    Time: {result['time_ms']:.0f}ms  Tokens: {result['num_output_tokens']}")
+            log.info(f"    Output: {result['output_text'][:200].replace(chr(10), chr(92)+'n')}...")
             torch.cuda.empty_cache()
 
     # ─── Phase 2: STAR ───
@@ -178,150 +307,70 @@ def main():
         if result:
             star_results.append(result)
             log.info(f"    Visual tokens: {result['num_visual_tokens']}")
-            log.info(f"    Time: {result['time_ms']:.0f}ms")
-            log.info(f"    Output tokens: {result['num_output_tokens']}")
+            log.info(f"    Time: {result['time_ms']:.0f}ms  Tokens: {result['num_output_tokens']}")
             if result.get('tasc_score') is not None:
                 triggered = "⚠️ RECOVERED" if result['tasc_triggered'] else "OK"
-                log.info(f"    TASC score: {result['tasc_score']:.4f} → {triggered}")
-            preview = result['output_text'][:200].replace('\n', '\\n')
-            log.info(f"    Output: {preview}...")
+                log.info(f"    TASC: {result['tasc_score']:.4f} → {triggered}")
+            log.info(f"    Output: {result['output_text'][:200].replace(chr(10), chr(92)+'n')}...")
 
     remove_star_patches(model)
 
     # ─── Phase 3: Analysis ───
+    n = min(len(baseline_results), len(star_results))
     log.info(f"\n{'='*60}")
-    log.info(f"ANALYSIS")
+    log.info(f"ANALYSIS ({n} paired samples)")
     log.info(f"{'='*60}")
 
-    n = min(len(baseline_results), len(star_results))
-
-    log.info(f"\n  Per-sample comparison:")
-    header = (f"  {'Sample':<8} {'Video':<30} {'Baseline tok':>14} {'STAR tok':>14} "
-              f"{'Δ tok':>8} {'Δ time':>10} {'TASC':>8}")
-    log.info(header)
-    log.info(f"  {'─'*8} {'─'*30} {'─'*14} {'─'*14} {'─'*8} {'─'*10} {'─'*8}")
-
+    log.info(f"\n  {'Sample':<8} {'Video':<28} {'BL tok':>7} {'ST tok':>7} {'Δ tok':>7} {'Δ time':>8}  {'TASC':>8}")
+    log.info(f"  {'─'*8} {'─'*28} {'─'*7} {'─'*7} {'─'*7} {'─'*8}  {'─'*8}")
     for i in range(n):
         bl = baseline_results[i]
         st = star_results[i]
-        delta_tok = st['num_output_tokens'] - bl['num_output_tokens']
-        delta_time = st['time_ms'] - bl['time_ms']
-        tasc = st.get('tasc_score', float('nan'))
-        vname = bl['video'][:28]
-        log.info(f"  {i:<8} {vname:<30} {bl['num_output_tokens']:>14} "
-                 f"{st['num_output_tokens']:>14} {delta_tok:>+8} "
-                 f"{delta_time:>+9.0f}ms {tasc:>7.4f}")
+        dt = st["num_output_tokens"] - bl["num_output_tokens"]
+        dtime = st["time_ms"] - bl["time_ms"]
+        tasc = st.get("tasc_score", float("nan"))
+        log.info(f"  {i:<8} {bl['video'][:28]:<28} {bl['num_output_tokens']:>7} "
+                 f"{st['num_output_tokens']:>7} {dt:>+7} {dtime:>+8.0f}ms  {tasc:>7.4f}")
 
-    # Summary
-    avg_baseline_tok = sum(r['num_output_tokens'] for r in baseline_results[:n]) / n
-    avg_star_tok = sum(r['num_output_tokens'] for r in star_results[:n]) / n
-    avg_baseline_time = sum(r['time_ms'] for r in baseline_results[:n]) / n
-    avg_star_time = sum(r['time_ms'] for r in star_results[:n]) / n
+    summary = build_summary(baseline_results, star_results, n)
 
-    tasc_scores = [r['tasc_score'] for r in star_results[:n] if r.get('tasc_score') is not None]
-    tasc_triggered_count = sum(1 for r in star_results[:n] if r.get('tasc_triggered'))
+    log.info(f"\n  Summary:")
+    log.info(f"    Avg tokens: baseline={summary['inference']['avg_baseline_tokens']:.1f}, "
+             f"STAR={summary['inference']['avg_star_tokens']:.1f} "
+             f"(Δ={summary['inference']['delta_tokens']:+.1f})")
+    log.info(f"    Avg time:   baseline={summary['inference']['avg_baseline_time_ms']:.0f}ms, "
+             f"STAR={summary['inference']['avg_star_time_ms']:.0f}ms "
+             f"(speedup={summary['inference']['speedup_pct']:+.1f}%)")
+    log.info(f"    TASC: triggered={summary['recovery']['triggered_count']}/{n}, "
+             f"avg={summary['recovery']['avg_tasc_score']}")
 
-    log.info(f"\n  Summary (n={n}):")
-    log.info(f"    Avg output tokens: baseline={avg_baseline_tok:.1f}, "
-             f"STAR={avg_star_tok:.1f} (Δ={avg_star_tok - avg_baseline_tok:+.1f})")
-    log.info(f"    Avg time: baseline={avg_baseline_time:.0f}ms, "
-             f"STAR={avg_star_time:.0f}ms (Δ={avg_star_time - avg_baseline_time:+.0f}ms)")
+    log.info(f"\n  Compression:")
+    for lk, ls in summary["compression"]["per_layer"].items():
+        log.info(f"    L{lk}: θ={ls['theta']:.2f}, {ls['avg_vis_in']:.0f}→{ls['avg_kept']:.0f} "
+                 f"(prune {ls['avg_pruned']:.0f}), retention={ls['avg_retention']:.1%}, "
+                 f"FLOPs↓={ls['flops_saved_pct']:.1f}%")
+    log.info(f"    Cumulative: retention={summary['compression']['cumulative_token_retention']:.4f}, "
+             f"FLOPs↓={summary['compression']['cumulative_flops_compression_pct']:.1f}%")
 
-    if tasc_scores:
-        log.info(f"    TASC scores: mean={sum(tasc_scores)/len(tasc_scores):.4f}, "
-                 f"min={min(tasc_scores):.4f}, max={max(tasc_scores):.4f}")
-        log.info(f"    TASC triggered: {tasc_triggered_count}/{n} samples")
-
-    # ─── Compression & Retention Metrics ───
-    log.info(f"\n  Compression & Retention (REAL token deletion):")
-    log.info(f"  {'Layer':<8} {'θ':>6} {'Vis In':>8} {'Pruned':>8} {'Kept':>8} "
-             f"{'Retention':>10} {'Seq Len Δ':>10} {'FLOPs Saved':>11}")
-    log.info(f"  {'─'*8} {'─'*6} {'─'*8} {'─'*8} {'─'*8} "
-             f"{'─'*10} {'─'*10} {'─'*11}")
-
-    agg_stats = {}
-    for r in star_results[:n]:
-        for layer_idx, stats in r.get("merge_stats", {}).items():
-            if layer_idx not in agg_stats:
-                agg_stats[layer_idx] = {"n_vis": 0, "n_kept": 0, "n_pruned": 0,
-                                        "theta": stats["theta"]}
-            agg_stats[layer_idx]["n_vis"] += stats["n_vis"]
-            agg_stats[layer_idx]["n_kept"] += stats["n_kept"]
-            agg_stats[layer_idx]["n_pruned"] += stats["n_pruned"]
-
-    cumul_ret = 1.0
-    for layer_idx in sorted(agg_stats.keys()):
-        s = agg_stats[layer_idx]
-        ret = s["n_kept"] / s["n_vis"] if s["n_vis"] > 0 else 1.0
-        cumul_ret *= ret
-        flops_saved = (1.0 - ret ** 2) * 100
-        log.info(f"  L{layer_idx:<7} {s['theta']:>6.2f} {s['n_vis']:>8} "
-                 f"{s['n_pruned']:>8} {s['n_kept']:>8} "
-                 f"{ret:>9.1%} {'-':>10} "
-                 f"{flops_saved:>10.1f}%")
-
-    if agg_stats:
-        first_n_vis = agg_stats[min(agg_stats.keys())]["n_vis"]
-        final_n_vis = agg_stats[max(agg_stats.keys())]["n_kept"]
-        cumul_retention = cumul_ret
-        cumul_flops_saved = (1.0 - cumul_retention ** 2) * 100
-        log.info(f"  {'─'*8} {'─'*6} {'─'*8} {'─'*8} {'─'*8} "
-                 f"{'─'*10} {'─'*10} {'─'*11}")
-        log.info(f"  Token retention: {first_n_vis} → {final_n_vis} visual tokens "
-                 f"(cumulative {cumul_retention:.1%})")
-        log.info(f"  FLOPs compression (attention): {cumul_flops_saved:.1f}%")
-
-    # ─── Phase 4: Qualitative comparison ───
-    log.info(f"\n{'─'*50}")
-    log.info(f"QUALITATIVE COMPARISON")
-    log.info(f"{'─'*50}")
-
-    for i in range(n):
-        bl = baseline_results[i]
-        st = star_results[i]
-        log.info(f"\n  === Sample {i}: {bl['video']} ===")
-        log.info(f"  BASELINE: {bl['output_text'][:300]}")
-        log.info(f"  STAR:     {st['output_text'][:300]}")
-        if st.get('tasc_triggered'):
-            log.info(f"  [TASC RECOVERED: score={st['tasc_score']:.4f}]")
-
-    # Save results
+    # ─── Build output JSON ───
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    results_path = os.path.join(OUTPUT_DIR, "eval_results.json")
-    with open(results_path, 'w') as f:
-        json.dump({
-            "config": {
-                "merge_schedule": MERGE_SCHEDULE,
-                "recovery_layer": RECOVERY_LAYER,
-                "tasc_threshold": TASC_THRESHOLD,
-                "recovery_blend_alpha": RECOVERY_BLEND_ALPHA,
-                "n_samples": n,
-            },
-            "summary": {
-                "avg_baseline_tokens": avg_baseline_tok,
-                "avg_star_tokens": avg_star_tok,
-                "avg_baseline_time_ms": avg_baseline_time,
-                "avg_star_time_ms": avg_star_time,
-                "tasc_scores": tasc_scores,
-                "tasc_triggered_count": tasc_triggered_count,
-            },
-            "per_sample": [
-                {
-                    "video": baseline_results[i]['video'],
-                    "baseline_output": baseline_results[i]['output_text'],
-                    "star_output": star_results[i]['output_text'],
-                    "baseline_tokens": baseline_results[i]['num_output_tokens'],
-                    "star_tokens": star_results[i]['num_output_tokens'],
-                    "baseline_time_ms": baseline_results[i]['time_ms'],
-                    "star_time_ms": star_results[i]['time_ms'],
-                    "tasc_score": star_results[i].get('tasc_score'),
-                    "tasc_triggered": star_results[i].get('tasc_triggered', False),
-                    "merge_stats": star_results[i].get('merge_stats', {}),
-                }
-                for i in range(n)
-            ],
-        }, f, indent=2, ensure_ascii=False)
+    captions = build_captions_output(baseline_results, star_results, events_map, test_data)
 
+    output = {
+        "config": {
+            "merge_schedule": MERGE_SCHEDULE,
+            "recovery_layer": RECOVERY_LAYER,
+            "tasc_threshold": TASC_THRESHOLD,
+            "recovery_blend_alpha": RECOVERY_BLEND_ALPHA,
+            "max_new_tokens": args.max_new_tokens,
+        },
+        "summary": summary,
+        "captions": captions,
+    }
+
+    results_path = os.path.join(OUTPUT_DIR, "eval_results.json")
+    with open(results_path, "w") as f:
+        json.dump(output, f, indent=2, ensure_ascii=False)
     log.info(f"\nResults saved to: {results_path}")
     log.info("Done.")
 

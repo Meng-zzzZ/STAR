@@ -1,14 +1,14 @@
 """
 # Run: conda activate videollama2_env && python STAR/scripts/eval_deepseek.py
 
-DeepSeek-Reasoner Evaluation for STAR Merge+Recovery
+DeepSeek-Reasoner Benchmark for STAR Merge+Recovery
 =====================================================
 Aligned with eval/eval_deepseek.py methodology.
 Evaluates baseline vs STAR outputs using DeepSeek as judge.
-Computes Correct/Missed/Incorrect/Hallucination per sample.
 
 Input:  STAR/outputs/eval_results.json
-Output: STAR/outputs/eval_deepseek.json
+Output: STAR/outputs/eval_deepseek.json  — full benchmark with metrics,
+        pruning params, recovery status, per-sample breakdown
 """
 
 import sys
@@ -27,6 +27,8 @@ STAR_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_DIR = os.path.join(STAR_DIR, "outputs")
 if STAR_DIR not in sys.path:
     sys.path.insert(0, STAR_DIR)
+
+from star import MERGE_SCHEDULE, RECOVERY_LAYER, TASC_THRESHOLD, RECOVERY_BLEND_ALPHA
 
 LOCK = threading.Lock()
 
@@ -207,218 +209,373 @@ def deepseek_eval_one(item):
         return item
 
 
+# ═══════════════════════════════════════════════════════════════
+# Output formatting
+# ═══════════════════════════════════════════════════════════════
+
+def compute_metrics(items):
+    """Compute aggregate metrics for a list of eval items."""
+    if not items:
+        return None
+
+    n = len(items)
+    total_events = sum(len(it["events"]) for it in items)
+    total_correct = sum(it.get("Correct", 0) for it in items)
+    total_missed = sum(it.get("Missed", 0) for it in items)
+    total_incorrect = sum(it.get("Incorrect", 0) for it in items)
+    total_hall = sum(it.get("Hallucination", 0) for it in items)
+
+    eer = (total_missed + total_incorrect + total_hall) / total_events if total_events > 0 else 0
+
+    return {
+        "n_samples": n,
+        "n_events": total_events,
+        "correct": total_correct,
+        "missed": total_missed,
+        "incorrect": total_incorrect,
+        "hallucination": total_hall,
+        "correct_rate": round(total_correct / total_events, 4) if total_events else 0,
+        "miss_rate": round(total_missed / total_events, 4) if total_events else 0,
+        "incorrect_rate": round(total_incorrect / total_events, 4) if total_events else 0,
+        "hall_rate": round(total_hall / total_events, 4) if total_events else 0,
+        "eer": round(eer, 4),
+    }
+
+
+def build_benchmark_output(caption_data, baseline_eval, star_eval):
+    """Build the comprehensive benchmark JSON."""
+    bl_metrics = compute_metrics(baseline_eval)
+    st_metrics = compute_metrics(star_eval)
+
+    # ─── EER comparison ───
+    if bl_metrics and st_metrics:
+        eer_delta = round(st_metrics["eer"] - bl_metrics["eer"], 4)
+        if eer_delta < 0.01:
+            quality_status = "preserved"
+            quality_label = "Quality preserved (ΔEER < 1%)"
+        elif eer_delta < 0.05:
+            quality_status = "slightly_affected"
+            quality_label = f"Quality slightly affected (ΔEER = {eer_delta:+.1%})"
+        else:
+            quality_status = "degraded"
+            quality_label = f"Quality degraded (ΔEER = {eer_delta:+.1%})"
+    else:
+        eer_delta = None
+        quality_status = "unknown"
+        quality_label = "Unknown"
+
+    # ─── Recovery summary ───
+    tasc_scores = []
+    tasc_triggered_list = []
+    for item in caption_data["captions"]:
+        star = item.get("star", {})
+        if star.get("tasc_score") is not None:
+            tasc_scores.append(star["tasc_score"])
+            tasc_triggered_list.append(star.get("tasc_triggered", False))
+
+    n_captions = len(caption_data["captions"])
+    recovery_summary = {
+        "enabled": True,
+        "recovery_layer": RECOVERY_LAYER,
+        "tasc_threshold": TASC_THRESHOLD,
+        "blend_alpha": RECOVERY_BLEND_ALPHA,
+        "triggered_count": sum(tasc_triggered_list),
+        "triggered_rate": round(sum(tasc_triggered_list) / n_captions, 4) if n_captions else 0,
+        "avg_tasc_score": round(sum(tasc_scores) / len(tasc_scores), 4) if tasc_scores else None,
+        "min_tasc_score": round(min(tasc_scores), 4) if tasc_scores else None,
+        "max_tasc_score": round(max(tasc_scores), 4) if tasc_scores else None,
+    }
+
+    # ─── Pruning summary (from captions) ───
+    layer_agg = {}
+    for item in caption_data["captions"]:
+        trace = item.get("star", {}).get("pruning_trace", {})
+        for lk, ls in trace.items():
+            if lk not in layer_agg:
+                layer_agg[lk] = {"theta": ls["theta"], "n_vis_total": 0, "n_kept_total": 0, "n_pruned_total": 0}
+            layer_agg[lk]["n_vis_total"] += ls["n_vis_in"]
+            layer_agg[lk]["n_kept_total"] += ls["n_kept"]
+            layer_agg[lk]["n_pruned_total"] += ls["n_pruned"]
+
+    pruning_per_layer = {}
+    for lk in sorted(layer_agg.keys(), key=int):
+        s = layer_agg[lk]
+        avg_ret = s["n_kept_total"] / s["n_vis_total"] if s["n_vis_total"] else 1.0
+        pruning_per_layer[lk] = {
+            "theta": s["theta"],
+            "avg_vis_in": round(s["n_vis_total"] / n_captions, 1) if n_captions else 0,
+            "avg_kept": round(s["n_kept_total"] / n_captions, 1) if n_captions else 0,
+            "avg_pruned": round(s["n_pruned_total"] / n_captions, 1) if n_captions else 0,
+            "avg_retention": round(avg_ret, 4),
+            "flops_saved_pct": round((1.0 - avg_ret ** 2) * 100, 2),
+        }
+
+    # Cumulative
+    cumul_ret = 1.0
+    for lk in sorted(pruning_per_layer.keys(), key=int):
+        cumul_ret *= pruning_per_layer[lk]["avg_retention"]
+
+    pruning_summary = {
+        "merge_layers": list(sorted(int(k) for k in pruning_per_layer.keys())),
+        "per_layer": pruning_per_layer,
+        "cumulative_token_retention": round(cumul_ret, 4),
+        "cumulative_flops_compression_pct": round((1.0 - cumul_ret ** 2) * 100, 2),
+    }
+
+    # ─── Build per-sample entries ───
+    per_sample = []
+    eval_by_video = {}
+    for e in baseline_eval + star_eval:
+        vid = e.get("id", ["?"])[0]
+        mode = e.get("_mode")
+        key = (vid, mode)
+        eval_by_video[key] = e
+
+    for item in caption_data["captions"]:
+        video = item["video"]
+        basename = os.path.basename(video)
+        bl_eval = eval_by_video.get((basename, "baseline"), {})
+        st_eval = eval_by_video.get((basename, "star"), {})
+
+        bl_n_events = len(bl_eval.get("events", []))
+        st_n_events = len(st_eval.get("events", []))
+
+        bl_eer = ((bl_eval.get("Missed", 0) + bl_eval.get("Incorrect", 0) + bl_eval.get("Hallucination", 0))
+                  / bl_n_events) if bl_n_events else 0
+        st_eer = ((st_eval.get("Missed", 0) + st_eval.get("Incorrect", 0) + st_eval.get("Hallucination", 0))
+                  / st_n_events) if st_n_events else 0
+
+        per_sample.append({
+            "video": basename,
+            "ground_truth_events": item.get("ground_truth_events", []),
+            "n_events": bl_n_events,
+            "baseline": {
+                "caption": item.get("baseline", {}).get("output_text", ""),
+                "num_output_tokens": item.get("baseline", {}).get("num_output_tokens", 0),
+                "time_ms": item.get("baseline", {}).get("time_ms", 0),
+                "correct": bl_eval.get("Correct", 0),
+                "missed": bl_eval.get("Missed", 0),
+                "incorrect": bl_eval.get("Incorrect", 0),
+                "hallucination": bl_eval.get("Hallucination", 0),
+                "eer": round(bl_eer, 4),
+            },
+            "star": {
+                "caption": item.get("star", {}).get("output_text", ""),
+                "num_output_tokens": item.get("star", {}).get("num_output_tokens", 0),
+                "time_ms": item.get("star", {}).get("time_ms", 0),
+                "correct": st_eval.get("Correct", 0),
+                "missed": st_eval.get("Missed", 0),
+                "incorrect": st_eval.get("Incorrect", 0),
+                "hallucination": st_eval.get("Hallucination", 0),
+                "eer": round(st_eer, 4),
+                "tasc_score": item.get("star", {}).get("tasc_score"),
+                "tasc_triggered": item.get("star", {}).get("tasc_triggered", False),
+                "recovery_applied": item.get("star", {}).get("tasc_triggered", False),
+                "pruning_trace": item.get("star", {}).get("pruning_trace", {}),
+                "cumulative_token_retention": item.get("star", {}).get("cumulative_token_retention"),
+                "flops_compression_pct": item.get("star", {}).get("flops_compression_pct"),
+            },
+            "eer_delta": round(st_eer - bl_eer, 4),
+        })
+
+    # ─── Assemble ───
+    return {
+        "config": {
+            "merge_schedule": MERGE_SCHEDULE,
+            "recovery_layer": RECOVERY_LAYER,
+            "tasc_threshold": TASC_THRESHOLD,
+            "recovery_blend_alpha": RECOVERY_BLEND_ALPHA,
+            "evaluation_model": "deepseek-reasoner",
+        },
+        "benchmark_summary": {
+            "baseline_metrics": bl_metrics,
+            "star_metrics": st_metrics,
+            "eer_comparison": {
+                "baseline_eer": bl_metrics["eer"] if bl_metrics else None,
+                "star_eer": st_metrics["eer"] if st_metrics else None,
+                "eer_delta": eer_delta,
+                "quality_status": quality_status,
+                "quality_label": quality_label,
+            },
+            "recovery_summary": recovery_summary,
+            "pruning_summary": pruning_summary,
+        },
+        "per_sample": per_sample,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════
+
 def main():
-    # Load STAR eval results
+    # Load STAR eval results (captions format)
     results_path = os.path.join(OUTPUT_DIR, "eval_results.json")
     if not os.path.exists(results_path):
-        # Fallback to old path
         results_path = os.path.join(STAR_DIR, "star_eval_results.json")
         if not os.path.exists(results_path):
-            print(f"ERROR: No eval results found. Run scripts/eval.py first.")
+            print("ERROR: No eval results found. Run scripts/eval.py first.")
             return
 
     with open(results_path) as f:
-        star_data = json.load(f)
+        caption_data = json.load(f)
 
     # Load ground truth events
     events_path = "/root/autodl-tmp/VideoLLaMA2/data/video-SALMONN_2_testset/video_salmonn2_test.json"
     with open(events_path) as f:
-        events_data = json.load(f)
+        events_list = json.load(f)
 
     events_map = {}
-    for item in events_data:
+    for item in events_list:
         key = item["video"]
         events_map[key] = item.get("events", [])
         basename = os.path.basename(key)
         if basename not in events_map:
             events_map[basename] = item.get("events", [])
 
-    # Build evaluation items
+    # Build evaluation items from captions format
     baseline_items = []
     star_items = []
-    for sample in star_data["per_sample"]:
+    for sample in caption_data.get("captions", caption_data.get("per_sample", [])):
         video = sample["video"]
         ref = events_map.get(video) or events_map.get(os.path.basename(video))
+
+        baseline_text = sample.get("baseline", {}).get("output_text", "")
+        star_text = sample.get("star", {}).get("output_text", "")
+
+        if isinstance(baseline_text, str) and isinstance(star_text, str):
+            pass
+        else:
+            # Old format fallback
+            baseline_text = sample.get("baseline_output", "")
+            star_text = sample.get("star_output", "")
+            ref = events_map.get(video) or events_map.get(os.path.basename(video))
+
         if ref is None:
             print(f"  WARNING: No events found for {video}")
             continue
 
         baseline_items.append({
             "id": [os.path.basename(video)],
-            "pred": sample["baseline_output"],
+            "pred": baseline_text,
             "events": ref,
             "_mode": "baseline",
-            "_tasc_score": sample.get("tasc_score"),
-            "_tasc_triggered": sample.get("tasc_triggered", False),
         })
         star_items.append({
             "id": [os.path.basename(video)],
-            "pred": sample["star_output"],
+            "pred": star_text,
             "events": ref,
             "_mode": "star",
-            "_tasc_score": sample.get("tasc_score"),
-            "_tasc_triggered": sample.get("tasc_triggered", False),
         })
 
     all_items = baseline_items + star_items
-    n_total = len(all_items)
-    print(f"Loaded {len(baseline_items)} baseline + {len(star_items)} STAR = {n_total} items")
+    print(f"Loaded {len(baseline_items)} baseline + {len(star_items)} STAR = {len(all_items)} items")
     print(f"DeepSeek API: deepseek-reasoner\n")
 
     # ─── Run evaluation with retries ───
-    total_result = []
+    all_eval_results = []
 
-    for round_idx in range(1):
-        print(f"\n{'='*50}")
-        print(f"Round {round_idx+1}")
-        print(f"{'='*50}")
+    print(f"{'='*50}")
+    print("DeepSeek Evaluation")
+    print(f"{'='*50}")
 
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        responses = list(executor.map(deepseek_eval_one, all_items))
+
+    ok = [r for r in responses if "Hallucination" in r]
+    fail = [r for r in responses if "Hallucination" not in r]
+    all_eval_results = ok
+
+    print(f"  Round 1: {len(ok)} success, {len(fail)} failed")
+
+    retry_k = 0
+    while len(fail) > 0 and retry_k < 3:
+        retry_k += 1
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            responses = list(executor.map(deepseek_eval_one, all_items))
+            responses = list(executor.map(deepseek_eval_one, fail))
 
-        result = [r for r in responses if "Hallucination" in r]
-        ignore = [r for r in responses if "Hallucination" not in r]
+        new_ok = [r for r in responses if "Hallucination" in r]
+        fail = [r for r in responses if "Hallucination" not in r]
+        all_eval_results += new_ok
+        print(f"  Retry {retry_k}: +{len(new_ok)} success, {len(fail)} remaining")
 
-        print(f"  Success: {len(result)}, Failed: {len(ignore)}")
+    if len(fail) > 0:
+        print(f"  WARNING: {len(fail)} items failed after all retries")
 
-        retry_k = 0
-        while len(ignore) > 0 and retry_k < 3:
-            retry_k += 1
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-                responses = list(executor.map(deepseek_eval_one, ignore))
+    # ─── Split by mode ───
+    baseline_eval = [r for r in all_eval_results if r.get("_mode") == "baseline"]
+    star_eval = [r for r in all_eval_results if r.get("_mode") == "star"]
 
-            new_ok = [r for r in responses if "Hallucination" in r]
-            ignore = [r for r in responses if "Hallucination" not in r]
-            result += new_ok
+    # ─── Build & save benchmark ───
+    benchmark = build_benchmark_output(caption_data, baseline_eval, star_eval)
 
-            print(f"  Retry {retry_k}: +{len(new_ok)} success, {len(ignore)} remaining")
-
-        if len(ignore) == 0:
-            break
-
-        all_items = ignore
-
-    # ─── Aggregate results by mode ───
-    baseline_results = [r for r in result if r.get("_mode") == "baseline"]
-    star_results = [r for r in result if r.get("_mode") == "star"]
+    # ─── Print summary ───
+    bm = benchmark["benchmark_summary"]
+    bl = bm["baseline_metrics"]
+    st = bm["star_metrics"]
 
     print(f"\n{'='*70}")
-    print("FINAL RESULTS")
+    print("BENCHMARK RESULTS")
     print(f"{'='*70}")
 
-    for name, results in [("BASELINE", baseline_results), ("STAR", star_results)]:
-        if not results:
-            print(f"  {name}: NO RESULTS")
-            continue
+    if bl:
+        print(f"\n  BASELINE ({bl['n_samples']} samples, {bl['n_events']} events):")
+        print(f"    Correct:       {bl['correct']:>4} ({bl['correct_rate']:.1%})")
+        print(f"    Missed:        {bl['missed']:>4} ({bl['miss_rate']:.1%})")
+        print(f"    Incorrect:     {bl['incorrect']:>4} ({bl['incorrect_rate']:.1%})")
+        print(f"    Hallucination: {bl['hallucination']:>4} ({bl['hall_rate']:.1%})")
+        print(f"    EER:           {bl['eer']:.1%}")
 
-        n = len(results)
-        total_events = sum(len(it["events"]) for it in results)
-        total_correct = sum(it.get("Correct", 0) for it in results)
-        total_missed = sum(it.get("Missed", 0) for it in results)
-        total_incorrect = sum(it.get("Incorrect", 0) for it in results)
-        total_hall = sum(it.get("Hallucination", 0) for it in results)
+    if st:
+        print(f"\n  STAR ({st['n_samples']} samples, {st['n_events']} events):")
+        print(f"    Correct:       {st['correct']:>4} ({st['correct_rate']:.1%})")
+        print(f"    Missed:        {st['missed']:>4} ({st['miss_rate']:.1%})")
+        print(f"    Incorrect:     {st['incorrect']:>4} ({st['incorrect_rate']:.1%})")
+        print(f"    Hallucination: {st['hallucination']:>4} ({st['hall_rate']:.1%})")
+        print(f"    EER:           {st['eer']:.1%}")
 
-        eer = (total_missed + total_incorrect + total_hall) / total_events
-        cor_rate = total_correct / total_events
-        miss_rate = total_missed / total_events
-        inc_rate = total_incorrect / total_events
-        hall_rate = total_hall / total_events
+    comp = bm["eer_comparison"]
+    print(f"\n  {'─'*50}")
+    print(f"  EER:  Baseline={comp['baseline_eer']:.1%} → STAR={comp['star_eer']:.1%} "
+          f"(Δ={comp['eer_delta']:+.1%})  [{comp['quality_label']}]")
 
-        print(f"\n  {name} ({n} samples, {total_events} events):")
-        print(f"    Correct:       {total_correct:>4} ({cor_rate:.1%})")
-        print(f"    Missed:        {total_missed:>4} ({miss_rate:.1%})")
-        print(f"    Incorrect:     {total_incorrect:>4} ({inc_rate:.1%})")
-        print(f"    Hallucination: {total_hall:>4} ({hall_rate:.1%})")
-        print(f"    EER:           {eer:.1%}  (lower = better)")
+    rec = bm["recovery_summary"]
+    print(f"\n  Recovery:")
+    print(f"    Layer L{RECOVERY_LAYER}, TASC θ<{TASC_THRESHOLD}")
+    print(f"    Triggered: {rec['triggered_count']}/{bl['n_samples']} "
+          f"({rec['triggered_rate']:.0%}), avg TASC={rec['avg_tasc_score']:.4f}")
 
-    # Comparison
-    if len(baseline_results) > 0 and len(star_results) > 0:
-        n_bl = len(baseline_results)
-        n_st = len(star_results)
-        total_ev_bl = sum(len(it["events"]) for it in baseline_results)
-        total_ev_st = sum(len(it["events"]) for it in star_results)
+    pr = bm["pruning_summary"]
+    print(f"\n  Pruning:")
+    for lk in sorted(pr["per_layer"].keys(), key=int):
+        p = pr["per_layer"][lk]
+        print(f"    L{lk}: θ={p['theta']:.2f}, {p['avg_vis_in']:.0f}→{p['avg_kept']:.0f} tokens "
+              f"(retention={p['avg_retention']:.1%}, FLOPs↓={p['flops_saved_pct']:.1f}%)")
+    print(f"    Cumulative: retention={pr['cumulative_token_retention']:.4f}, "
+          f"FLOPs↓={pr['cumulative_flops_compression_pct']:.1f}%")
 
-        bl_eer = (sum(it.get("Missed", 0) + it.get("Incorrect", 0) + it.get("Hallucination", 0)
-                      for it in baseline_results)) / total_ev_bl
-        st_eer = (sum(it.get("Missed", 0) + it.get("Incorrect", 0) + it.get("Hallucination", 0)
-                      for it in star_results)) / total_ev_st
-        delta = st_eer - bl_eer
-
-        print(f"\n  {'─'*50}")
-        print(f"  EER: Baseline={bl_eer:.1%} → STAR={st_eer:.1%} (Δ={delta:+.1%})")
-        if delta < 0.01:
-            print(f"  ✓ STAR quality preserved (EER Δ < 1%)")
-        elif delta < 0.05:
-            print(f"  ~ STAR quality slightly affected (EER Δ = {delta:+.1%})")
-        else:
-            print(f"  ⚠ STAR quality degraded (EER Δ = {delta:+.1%})")
-
-        # Per-sample breakdown
-        print(f"\n  Per-sample:")
-        print(f"  {'Video':<18} {'Mode':<10} {'C':>4} {'M':>4} {'I':>4} {'H':>4} {'TASC':>8}")
-        print(f"  {'─'*18} {'─'*10} {'─'*4} {'─'*4} {'─'*4} {'─'*4} {'─'*8}")
-        for it in sorted(result, key=lambda x: (x.get("id", [""])[0], x.get("_mode", ""))):
-            vid = it.get("id", ["?"])[0][:16]
-            mode = it.get("_mode", "?")
-            c = it.get("Correct", 0)
-            m = it.get("Missed", 0)
-            i = it.get("Incorrect", 0)
-            h = it.get("Hallucination", 0)
-            tasc = it.get("_tasc_score")
+    # Per-sample table
+    print(f"\n  Per-sample breakdown:")
+    print(f"  {'Video':<18} {'Mode':<10} {'C':>4} {'M':>4} {'I':>4} {'H':>4} "
+          f"{'EER':>7} {'TASC':>8} {'Prune':>8} {'F↓':>6}")
+    print(f"  {'─'*18} {'─'*10} {'─'*4} {'─'*4} {'─'*4} {'─'*4} {'─'*7} {'─'*8} {'─'*8} {'─'*6}")
+    for s in benchmark["per_sample"]:
+        for mode in ["baseline", "star"]:
+            m = s[mode]
+            tasc = m.get("tasc_score")
             tasc_str = f"{tasc:.4f}" if tasc is not None else "-"
-            print(f"  {vid:<18} {mode:<10} {c:>4} {m:>4} {i:>4} {h:>4} {tasc_str:>8}")
-
-    # Compute EER for save
-    if len(baseline_results) > 0:
-        total_ev_bl = sum(len(it["events"]) for it in baseline_results)
-        save_bl_eer = (sum(it.get("Missed", 0) + it.get("Incorrect", 0) + it.get("Hallucination", 0)
-                           for it in baseline_results)) / total_ev_bl
-    else:
-        save_bl_eer = None
-
-    if len(star_results) > 0:
-        total_ev_st = sum(len(it["events"]) for it in star_results)
-        save_st_eer = (sum(it.get("Missed", 0) + it.get("Incorrect", 0) + it.get("Hallucination", 0)
-                           for it in star_results)) / total_ev_st
-    else:
-        save_st_eer = None
+            ret = m.get("cumulative_token_retention")
+            prune_str = f"{ret:.1%}" if ret is not None else "-"
+            flops = m.get("flops_compression_pct")
+            flops_str = f"{flops:.0f}%" if flops is not None else "-"
+            print(f"  {s['video'][:16]:<18} {mode:<10} {m['correct']:>4} {m['missed']:>4} "
+                  f"{m['incorrect']:>4} {m['hallucination']:>4} "
+                  f"{m['eer']:>6.1%} {tasc_str:>8} {prune_str:>8} {flops_str:>6}")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    out = {
-        "config": star_data.get("config", {}),
-        "baseline_metrics": {
-            "correct": sum(it.get("Correct", 0) for it in baseline_results),
-            "missed": sum(it.get("Missed", 0) for it in baseline_results),
-            "incorrect": sum(it.get("Incorrect", 0) for it in baseline_results),
-            "hallucination": sum(it.get("Hallucination", 0) for it in baseline_results),
-            "eer": round(save_bl_eer, 4) if save_bl_eer is not None else None,
-        },
-        "star_metrics": {
-            "correct": sum(it.get("Correct", 0) for it in star_results),
-            "missed": sum(it.get("Missed", 0) for it in star_results),
-            "incorrect": sum(it.get("Incorrect", 0) for it in star_results),
-            "hallucination": sum(it.get("Hallucination", 0) for it in star_results),
-            "eer": round(save_st_eer, 4) if save_st_eer is not None else None,
-        },
-        "per_sample": [],
-    }
-
-    for it in sorted(result, key=lambda x: (x.get("id", [""])[0], x.get("_mode", ""))):
-        out["per_sample"].append({
-            "video": it.get("id", ["?"])[0],
-            "mode": it.get("_mode"),
-            "n_events": len(it.get("events", [])),
-            "tasc_score": it.get("_tasc_score"),
-            "tasc_triggered": it.get("_tasc_triggered"),
-            "correct": it.get("Correct", 0),
-            "missed": it.get("Missed", 0),
-            "incorrect": it.get("Incorrect", 0),
-            "hallucination": it.get("Hallucination", 0),
-        })
-
     out_path = os.path.join(OUTPUT_DIR, "eval_deepseek.json")
-    with open(out_path, 'w') as f:
-        json.dump(out, f, indent=2, ensure_ascii=False)
+    with open(out_path, "w") as f:
+        json.dump(benchmark, f, indent=2, ensure_ascii=False)
     print(f"\nResults saved to: {out_path}")
 
 
