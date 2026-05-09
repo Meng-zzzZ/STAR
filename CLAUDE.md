@@ -40,6 +40,10 @@ logging.basicConfig(
 )
 ```
 
+## STAR Design Document
+
+`STAR/DESIGN.md` is the canonical design document. When the approach changes, update DESIGN.md first, then implement. Read DESIGN.md before making any changes to STAR code.
+
 ## STAR Package Structure
 
 ```
