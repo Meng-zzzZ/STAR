@@ -1,6 +1,6 @@
 """
-# Run: conda activate videollama2_env && python STAR/scripts/eval.py --n-samples 5
-# Run: conda activate videollama2_env && python STAR/scripts/eval.py --n-samples 30
+# Run: conda activate videollama2_env && python STAR/exp/eval.py --n-samples 5
+# Run: conda activate videollama2_env && python STAR/exp/eval.py --n-samples 30
 
 STAR Merge+Recovery — N-Sample Evaluation
 ==========================================
@@ -26,11 +26,11 @@ from star import (
     load_model_and_data, prepare_input,
     apply_star_patches, remove_star_patches,
     get_star_state, setup_logging,
-    MERGE_SCHEDULE, RECOVERY_LAYER, TASC_THRESHOLD, RECOVERY_BLEND_ALPHA,
+    MERGE_SCHEDULE, RECOVERY_LAYER, RECOVERY_LAYER_2, TASC_THRESHOLD, RECOVERY_BLEND_ALPHA,
     VIDEO_TOKEN_ID,
 )
 
-DATA_DIR = "/root/autodl-tmp/VideoLLaMA2/data/video-SALMONN_2_testset"
+DATA_DIR = "/root/autodl-tmp/video-SALMONN-2/data"
 OUTPUT_DIR = os.path.join(STAR_DIR, "outputs")
 EVENTS_PATH = os.path.join(DATA_DIR, "video_salmonn2_test.json")
 
@@ -136,16 +136,19 @@ def build_captions_output(baseline_results, star_results, events_map, test_data)
         pruning_trace = {}
         cumul_ret = 1.0
         cumul_vis = bl["num_visual_tokens"]
-        for layer_key in sorted(st.get("merge_stats", {}).keys(), key=int):
+        for layer_key in sorted(
+            [k for k in st.get("merge_stats", {}).keys() if isinstance(k, int) or k.isdigit()],
+            key=lambda k: int(k)
+        ):
             s = st["merge_stats"][layer_key]
             layer_ret = s["n_kept"] / s["n_vis"] if s["n_vis"] else 1.0
             cumul_vis = s["n_kept"]
             cumul_ret *= layer_ret
             pruning_trace[layer_key] = {
-                "theta": round(s["theta"], 4),
                 "n_vis_in": int(s["n_vis"]),
                 "n_kept": int(s["n_kept"]),
                 "n_pruned": int(s["n_pruned"]),
+                "n_clusters": int(s.get("n_clusters", 0)),
                 "retention": round(layer_ret, 4),
             }
 
@@ -192,22 +195,30 @@ def build_summary(baseline_results, star_results, n):
         for layer_key, s in r.get("merge_stats", {}).items():
             if layer_key not in layer_stats:
                 layer_stats[layer_key] = {"n_vis_total": 0, "n_kept_total": 0,
-                                          "n_pruned_total": 0, "theta": s["theta"]}
-            layer_stats[layer_key]["n_vis_total"] += s["n_vis"]
-            layer_stats[layer_key]["n_kept_total"] += s["n_kept"]
-            layer_stats[layer_key]["n_pruned_total"] += s["n_pruned"]
+                                          "n_pruned_total": 0, "n_clusters_total": 0}
+            # merge layers use n_vis/n_kept/n_pruned; recovery layers use vis_before/vis_after
+            n_vis = s.get("n_vis", s.get("vis_before", 0))
+            n_kept = s.get("n_kept", s.get("vis_after", 0))
+            n_pruned = s.get("n_pruned", n_vis - n_kept)
+            layer_stats[layer_key]["n_vis_total"] += n_vis
+            layer_stats[layer_key]["n_kept_total"] += n_kept
+            layer_stats[layer_key]["n_pruned_total"] += n_pruned
+            layer_stats[layer_key]["n_clusters_total"] += s.get("n_clusters", s.get("n_overmerged", 0))
 
     per_layer = {}
     cumul_ret = 1.0
-    for layer_key in sorted(layer_stats.keys(), key=int):
+    for layer_key in sorted(
+        [k for k in layer_stats.keys() if isinstance(k, int) or k.isdigit()],
+        key=lambda k: int(k)
+    ):
         s = layer_stats[layer_key]
         avg_ret = s["n_kept_total"] / s["n_vis_total"] if s["n_vis_total"] else 1.0
         cumul_ret *= avg_ret
         per_layer[layer_key] = {
-            "theta": round(s["theta"], 4),
             "avg_vis_in": round(s["n_vis_total"] / n, 1),
             "avg_kept": round(s["n_kept_total"] / n, 1),
             "avg_pruned": round(s["n_pruned_total"] / n, 1),
+            "avg_clusters": round(s["n_clusters_total"] / n, 1),
             "avg_retention": round(avg_ret, 4),
             "flops_saved_pct": round((1.0 - avg_ret ** 2) * 100, 2),
         }
@@ -329,8 +340,9 @@ def main():
         dt = st["num_output_tokens"] - bl["num_output_tokens"]
         dtime = st["time_ms"] - bl["time_ms"]
         tasc = st.get("tasc_score", float("nan"))
+        tasc_str = f"{tasc:>7.4f}" if tasc is not None else f"{'N/A':>7}"
         log.info(f"  {i:<8} {bl['video'][:28]:<28} {bl['num_output_tokens']:>7} "
-                 f"{st['num_output_tokens']:>7} {dt:>+7} {dtime:>+8.0f}ms  {tasc:>7.4f}")
+                 f"{st['num_output_tokens']:>7} {dt:>+7} {dtime:>+8.0f}ms  {tasc_str}")
 
     summary = build_summary(baseline_results, star_results, n)
 
@@ -346,9 +358,9 @@ def main():
 
     log.info(f"\n  Compression:")
     for lk, ls in summary["compression"]["per_layer"].items():
-        log.info(f"    L{lk}: θ={ls['theta']:.2f}, {ls['avg_vis_in']:.0f}→{ls['avg_kept']:.0f} "
-                 f"(prune {ls['avg_pruned']:.0f}), retention={ls['avg_retention']:.1%}, "
-                 f"FLOPs↓={ls['flops_saved_pct']:.1f}%")
+        log.info(f"    L{lk}: {ls['avg_vis_in']:.0f}→{ls['avg_kept']:.0f} "
+                 f"({ls['avg_clusters']:.0f} clusters, prune {ls['avg_pruned']:.0f}), "
+                 f"retention={ls['avg_retention']:.1%}, FLOPs↓={ls['flops_saved_pct']:.1f}%")
     log.info(f"    Cumulative: retention={summary['compression']['cumulative_token_retention']:.4f}, "
              f"FLOPs↓={summary['compression']['cumulative_flops_compression_pct']:.1f}%")
 
@@ -360,6 +372,7 @@ def main():
         "config": {
             "merge_schedule": MERGE_SCHEDULE,
             "recovery_layer": RECOVERY_LAYER,
+            "recovery_layer_2": RECOVERY_LAYER_2,
             "tasc_threshold": TASC_THRESHOLD,
             "recovery_blend_alpha": RECOVERY_BLEND_ALPHA,
             "max_new_tokens": args.max_new_tokens,

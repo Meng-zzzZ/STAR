@@ -156,18 +156,101 @@ def recovery_check(state_before, state_after, layer_idx):
 
 ## 当前状态
 
-| 组件 | 状态 |
-|------|------|
-| 层次聚类 | ❌ 未实现 |
-| 文本引导粒度 | ❌ 未实现 |
-| mRoPE 感知合并 | ❌ 未实现 |
-| 恢复机制 | ❌ 未实现 |
-| 旧方案（注意力删除 + 混合恢复） | ✅ 已实现（10 sample eval 完成，27.8% 加速） |
+| 组件 | 状态 | 说明 |
+|------|------|------|
+| 语义聚类 | ✅ v4.0 | scipy agglomerative (average linkage) → per-frame dendrogram |
+| 文本引导粒度 | ✅ v4.0 | TG-ADC: single-pass top-down dendrogram cut — bottom-up min propagation + top-down recursive decision |
+| mRoPE 感知合并 | ✅ v4.0 | batched segment softmax weight + index_add_ merge |
+| 恢复机制 | ✅ v4.0 | Dendrogram Recovery: attention spike → re-cut dendrogram at stricter height → clone/reposition |
+| 批量化 merge | ✅ v4.0 | scatter (index_add_) 全 GPU 操作 |
+| 旧方案（注意力删除） | ✅ v1.0 | 已验证完成 |
+
+### v4.0 实现细节：单趟自顶向下树切割 + Dendrogram Recovery
+
+**TG-ADC v4.0 (Text-Guided Adaptive Dendrogram Cut)**：
+```
+1. Per frame: pairwise cosine distance → scipy agglomerative (average linkage) → linkage Z
+2. τᵢ = sim_low + (1 - norm_attn[i]) * (sim_high - sim_low)  (per-leaf threshold)
+3. Bottom-up min propagation: τ[node] = min(τ[left], τ[right])
+   → The strictest constraint wins — if ANY leaf demands fine detail, the entire subtree inherits it
+4. Top-down recursive cut:
+   def cut(node):
+       if merge_height ≤ τ[node] → output subtree as one cluster  (MERGE)
+       else → split: recurse on left and right children              (SPLIT)
+```
+
+对比 v3.0 两阶段方案：
+| | v3.0 两阶段 | v4.0 单趟 |
+|---|---|---|
+| 切割方式 | 全树粗切 + 底部33%补救 | 每个子树独立判断 |
+| 超参数 | sim_low, sim_high, REFINE_FRAC(0.33), recut_weight(0.4) | sim_low, sim_high |
+| 逻辑方向 | 先假设全不重要，再抢救 | 每个叶子直接声明需求 |
+| 时间复杂度 | O(n) (fcluster × 2) | O(n) (一次树遍历) |
+
+**Dendrogram Recovery** (不变)：
+```
+Merge layer (L5/L18): save linkage Z + per-cluster attention + cluster assignments
+Recovery layer (L7/L20):
+  1. Re-score text→visual attention at current layer
+  2. Compare post-attn / pre-attn per cluster → spike > 2.0x → over-merged
+  3. Re-cut saved dendrogram at stricter height (25th pct of merge heights × 0.20)
+  4. Clone merged token → k sub-tokens, each with distinct mRoPE position from saved pre-merge positions
+  5. Subsequent self-attention naturally differentiates clones
+```
+
+Note: v4.0 不再需要 Pre-merge ICV refinement。min propagation 天然阻止了过度粗合并——如果有任何一个叶子要求细粒度，整个子树都会继承该约束。
+
+**当前 schedule v3.0-final**（conservative-early, aggressive-late）：
+| 层 | sim_low | sim_high | 分区 | retention | 恢复 |
+|----|---------|----------|------|-----------|------|
+| L5 | 0.01 | 0.16 | H1 reading (conservative) | ~73% | → L7 check |
+| L12 | 0.01 | 0.20 | transition | ~83% | |
+| L18 | 0.01 | 0.30 | H2 consolidation (aggressive) | ~51% | → L20 check |
+| L26 | 0.01 | 0.28 | H2 consolidation | ~71% | |
+| **累计** | | | | **~21.9%** |
+
+**Conservative-early, aggressive-late 策略**：早期层的文本表征尚未充分发育，text→visual 注意力信号较嘈杂，因此 L5 保守保留（73%）。将激进的合并推迟到 L18，此时文本表征已成熟，能更可靠地识别事件相关的视觉 token。同时，L18 合并 49% token 使最后 10 层（L19-L28）受益于更短的序列长度，最大化墙钟加速。
+
+### 5-sample benchmark (2026-05-10, v3.0 final)
+
+| Metric | Baseline | STAR v3.0 | Δ |
+|--------|----------|-----------|---|
+| Avg time | 15144ms | 10682ms | **-29.5%** |
+| Avg output tokens | 517.2 | 500.0 | -17.2 (-3.3%) |
+| Recovery L7 triggered | — | 5/5 | avg +4 tokens |
+| Recovery L20 triggered | — | 5/5 | avg +2 tokens |
+| Cumulative retention | — | 21.93% | — |
+| FLOPs compression | — | 95.2% | — |
+
+Per-layer retention (5-sample avg):
+| L5 | L12 | L18 | L26 | Cumulative |
+|----|-----|-----|-----|------------|
+| 72.8% | 83.1% | 51.1% | 70.9% | 21.93% |
+
+**与 tune-1 (uniform aggressive) 对比**：
+| 指标 | tune-1 (aggressive L5) | tune-4 (conservative L5) |
+|------|------------------------|--------------------------|
+| L5 retention | 53.0% | 72.8% |
+| L18 retention | 67.3% | 51.1% |
+| 墙钟加速 | -7.1% | **+29.5%** |
+| Avg output tokens | 526.4 (+9.2) | 500.0 (-17.2) |
+| Cumulative retention | 21.75% | 21.93% |
+| Quality (DeepSeek EER Δ) | +8.1% | pending |
+
+**关键发现**：将激进合并从 L5 推迟到 L18 同时提高了质量和速度——L18 有更可靠的文本表征来指导合并决策，且 L19-L28 的短序列大幅减少了注意力计算。
+
+### 已知问题
+
+1. **L20 恢复效果微弱**：5/5 触发但平均仅 +0.4 tokens。说明 L18 合并质量足够好，几乎不需要纠正。
+2. **速度开销**：当前 scipy CPU 聚类增加 ~7% 延迟。CUDA 实现可消除。
+3. **阈值搜索**：当前阈值通过 3 轮手动调参找到。将来可用 calibration set 自动搜索。
 
 ---
 
 ## 里程碑
 
-1. **v1.0** 当前：简单打分 + 硬删除（DONE）
-2. **v2.0** 语义聚类 + 文本引导粒度（NEXT）
-3. **v3.0** 完整恢复机制 + DeepSeek benchmark 验证
+1. **v1.0** 简单打分 + 硬删除（DONE）
+2. **v2.0** 语义聚类 + 文本引导粒度（DONE — Union-Find, 4.7% retention）
+3. **v2.1** 批量化 merge + 同层归一化恢复检测（DONE）
+4. **v3.0** TG-ADC 两阶段树切割 + Dendrogram Recovery（DONE — 21.7% retention）
+5. **v4.0** 单趟自顶向下树切割（DONE — 去除 ICV，去除 REFINE_FRAC，逻辑干净）

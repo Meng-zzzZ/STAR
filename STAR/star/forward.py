@@ -1,22 +1,43 @@
-"""Model forward-patch wrapper — controls the decoder layer loop for STAR."""
+"""Model forward-patch wrapper — controls the decoder layer loop for STAR v4.0.
+
+Single-pass TG-ADC (Text-Guided Adaptive Dendrogram Cut) + Dendrogram Recovery.
+v4.0: bottom-up min propagation of per-leaf τ, then top-down recursive cut.
+"""
 
 import logging
 
 import torch
 import torch.nn.functional as F
 
-from .config import MERGE_SCHEDULE, RECOVERY_LAYER, TASC_THRESHOLD, RECOVERY_BLEND_ALPHA
+from .config import (
+    MERGE_SCHEDULE, RECOVERY_LAYER, RECOVERY_LAYER_2,
+    ATTENTION_SPIKE_RATIO,
+    TASC_THRESHOLD, RECOVERY_BLEND_ALPHA,
+)
 from .state import get_star_state
 
 log = logging.getLogger("STAR_MERGE")
 
 
 def _make_star_model_forward(orig_forward, layers, star_config):
-    """Wrap Qwen2_5_VLModel.forward to prune visual tokens between merge layers.
+    """Wrap Qwen2_5_VLModel.forward with TG-ADC v4.0 merge + dendrogram recovery.
 
-    Replaces the per-layer hooks with a full forward-patch, giving us control
-    over the layer loop to delete tokens and update all accompanying tensors
-    (causal mask, position IDs, position embeddings, cache position).
+    v4.0 flow:
+      Merge layers (L5, L12, L18, L26):
+        1. Score tokens via text→visual attention
+        2. Per-frame agglomerative clustering (scipy linkage)
+        3. TG-ADC v4.0: single-pass top-down text-guided dendrogram cut
+           - Bottom-up: τ[node] = min(τ[left], τ[right])
+           - Top-down: h ≤ τ → merge subtree; h > τ → split + recurse
+        4. Save dendrogram state for recovery (if needs_recovery)
+        5. Merge tokens by cluster
+
+      Recovery layers (L7 after L5, L20 after L18):
+        1. Re-compute text attention on merged tokens
+        2. Compare with saved pre-merge attention
+        3. For over-merged clusters: re-cut saved dendrogram at stricter height
+        4. Clone merged token → sub-tokens with different mRoPE positions
+        5. Let subsequent self-attention differentiate the clones
     """
 
     def star_forward(
@@ -95,6 +116,7 @@ def _make_star_model_forward(orig_forward, layers, star_config):
 
         merge_layers = set(star_config["merge_schedule"].keys())
         recovery_layer = star_config["recovery_layer"]
+        recovery_layer_2 = star_config["recovery_layer_2"]
 
         for layer_idx, decoder_layer in enumerate(layers):
             if output_hidden_states:
@@ -126,97 +148,46 @@ def _make_star_model_forward(orig_forward, layers, star_config):
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
 
-            # ── Prune visual tokens after merge layers ──
+            # ── TG-ADC v4.0: Single-pass hierarchical clustering + merge ──
             if layer_idx in merge_layers and vis_count > 0 and hidden_states.shape[1] > 1:
                 cfg = star_config["merge_schedule"][layer_idx]
-                theta = cfg["theta"]
+                _run_merge(
+                    layer_idx, cfg, hidden_states, vis_start, vis_count,
+                    position_ids, position_embeddings, causal_mask, cache_position,
+                    decoder_layer, state,
+                )
+                # Update locals from mutation
+                hidden_states = _last_merge_result["hidden_states"]
+                causal_mask = _last_merge_result["causal_mask"]
+                position_ids = _last_merge_result["position_ids"]
+                cache_position = _last_merge_result["cache_position"]
+                position_embeddings = _last_merge_result["position_embeddings"]
+                vis_count = _last_merge_result["vis_count"]
 
-                from .prune import score_visual_tokens, prune_visual_tokens
-                scores, _, _ = score_visual_tokens(hidden_states, vis_start, vis_count, decoder_layer)
+            # ── Dendrogram Recovery: check for over-merging ──
+            if layer_idx in (recovery_layer, recovery_layer_2) and vis_count > 0:
+                # Determine which merge layer to check
+                check_merge_layer = (
+                    5 if layer_idx == recovery_layer else
+                    18 if layer_idx == recovery_layer_2 else
+                    None
+                )
 
-                if scores is not None and len(scores) > 1:
-                    # Save pre-prune state for L5 recovery
-                    if cfg.get("needs_recovery"):
-                        vis_end = vis_start + vis_count
-                        state.l5_vis_hidden = hidden_states[0, vis_start:vis_end].bfloat16().clone()
-                        state.l5_vis_indices = torch.arange(vis_start, vis_end,
-                                                            device=hidden_states.device)
-                        state.l5_attention_scores = scores.clone()
-
-                    # Prune
-                    result = prune_visual_tokens(
-                        hidden_states, vis_start, vis_count, scores, theta,
-                        causal_mask, position_ids, cache_position, position_embeddings,
-                    )
-
-                    hidden_states = result["hidden_states"]
-                    causal_mask = result["causal_mask"]
-                    position_ids = result["position_ids"]
-                    cache_position = result["cache_position"]
-                    position_embeddings = result["position_embeddings"]
-                    vis_count = result["vis_count"]
-
-                    if cfg.get("needs_recovery"):
-                        state.l5_keep_mask_global = torch.zeros(
-                            result["n_vis"], dtype=torch.bool, device=hidden_states.device
+                if check_merge_layer is not None:
+                    saved = state.get_merge_state(check_merge_layer)
+                    if saved is not None and saved.dendro_state:
+                        _run_recovery(
+                            layer_idx, check_merge_layer, saved,
+                            hidden_states, vis_start, vis_count,
+                            position_ids, position_embeddings, causal_mask, cache_position,
+                            decoder_layer, state,
                         )
-                        sorted_idx = scores.argsort(descending=True)
-                        state.l5_keep_mask_global[sorted_idx[:result["n_kept"]]] = True
-
-                    state.merge_stats[layer_idx] = {
-                        "n_vis": result["n_vis"], "n_kept": result["n_kept"],
-                        "n_pruned": result["n_pruned"], "theta": theta,
-                        "retention": result["n_kept"] / result["n_vis"] if result["n_vis"] > 0 else 1.0,
-                    }
-
-                    log.info(
-                        f"  [L{layer_idx}] Pruned: {result['n_pruned']}/{result['n_vis']} vis tokens "
-                        f"({result['n_pruned']/result['n_vis']:.1%}), "
-                        f"kept {result['n_kept']}, total seq_len now {hidden_states.shape[1]}"
-                    )
-
-            # ── TASC recovery check ──
-            if layer_idx == recovery_layer and state.l5_vis_hidden is not None and vis_count > 0:
-                from .prune import score_visual_tokens
-                scores_l7, _, _ = score_visual_tokens(hidden_states, vis_start, vis_count, decoder_layer)
-
-                if scores_l7 is not None and state.l5_attention_scores is not None and len(scores_l7) == vis_count:
-                    l5_sorted = state.l5_attention_scores.argsort(descending=True)
-                    attn_l5_kept = state.l5_attention_scores[l5_sorted[:vis_count]]
-                    attn_l5_kept = attn_l5_kept / attn_l5_kept.sum()
-
-                    tasc_cos = F.cosine_similarity(
-                        attn_l5_kept.unsqueeze(0).float(),
-                        scores_l7.unsqueeze(0).float(),
-                    ).item()
-                    state.tasc_score = tasc_cos
-
-                    log.info(
-                        f"  [L{layer_idx}] TASC: cos_sim = {tasc_cos:.4f} "
-                        f"(threshold={star_config['tasc_threshold']})"
-                    )
-
-                    if tasc_cos < star_config["tasc_threshold"]:
-                        state.tasc_triggered = True
-                        l7_sorted = scores_l7.argsort(descending=True)
-                        n_recover = max(1, int(vis_count * 0.10))
-                        recover_local = l7_sorted[-n_recover:]
-
-                        l5_vis = state.l5_vis_hidden
-                        for local_idx in recover_local:
-                            global_pos = vis_start + local_idx
-                            orig_l5_idx = l5_sorted[local_idx].item()
-                            if orig_l5_idx < len(l5_vis):
-                                l5_val = l5_vis[orig_l5_idx].to(hidden_states.dtype)
-                                l7_val = hidden_states[0, global_pos]
-                                hidden_states[0, global_pos] = (
-                                    star_config["recovery_blend_alpha"] * l5_val +
-                                    (1 - star_config["recovery_blend_alpha"]) * l7_val
-                                )
-
-                        log.info(f"  [L{layer_idx}] TASC TRIGGERED — recovered {len(recover_local)} tokens")
-                    else:
-                        log.info(f"  [L{layer_idx}] TASC stable — no recovery needed")
+                        hidden_states = _last_recovery_result["hidden_states"]
+                        causal_mask = _last_recovery_result["causal_mask"]
+                        position_ids = _last_recovery_result["position_ids"]
+                        cache_position = _last_recovery_result["cache_position"]
+                        position_embeddings = _last_recovery_result["position_embeddings"]
+                        vis_count = _last_recovery_result["vis_count"]
 
         # ── Final norm and output ──
         hidden_states = self.norm(hidden_states)
@@ -241,6 +212,216 @@ def _make_star_model_forward(orig_forward, layers, star_config):
     return star_forward
 
 
+# ─── Module-level storage for merge/recovery results (avoids passing by reference) ───
+
+_last_merge_result = {}
+_last_recovery_result = {}
+
+
+def _run_merge(layer_idx, cfg, hidden_states, vis_start, vis_count,
+               position_ids, position_embeddings, causal_mask, cache_position,
+               decoder_layer, state):
+    """TG-ADC v4.0 merge: score → cluster → single-pass cut → merge → save state.
+
+    v4.0 uses text_guided_cut: bottom-up min propagation of per-leaf τ,
+    then top-down recursive decision (h ≤ τ → merge, h > τ → split).
+    No ICV refinement needed — min propagation naturally prevents over-coarse merging.
+    """
+    global _last_merge_result
+
+    from .prune import score_visual_tokens
+    from .cluster import (
+        compute_frame_similarities,
+        compute_per_token_thresholds,
+        build_merge_graph,
+        merge_tokens_by_clustering,
+    )
+
+    # Step 1: text→visual attention scores
+    scores, _, _ = score_visual_tokens(
+        hidden_states, vis_start, vis_count, decoder_layer
+    )
+
+    if scores is None or len(scores) <= 1:
+        _last_merge_result = {
+            "hidden_states": hidden_states, "causal_mask": causal_mask,
+            "position_ids": position_ids, "cache_position": cache_position,
+            "position_embeddings": position_embeddings,
+            "vis_start": vis_start, "vis_count": vis_count,
+            "n_vis": vis_count, "n_kept": vis_count, "n_pruned": 0,
+        }
+        return
+
+    sim_low = cfg.get("sim_low", 0.02)
+    sim_high = cfg.get("sim_high", 0.12)
+    needs_recovery = cfg.get("needs_recovery", False)
+
+    # Step 2: per-frame similarity
+    vis_end = vis_start + vis_count
+    hs_vis = hidden_states[0, vis_start:vis_end]
+    pos_t = position_ids[0, 0, vis_start:vis_end]
+    hs_vis_norm = F.normalize(hs_vis.float(), dim=-1)
+    frame_sims = compute_frame_similarities(hs_vis_norm, pos_t)
+
+    # Step 3: per-token adaptive thresholds
+    thresholds = compute_per_token_thresholds(scores, sim_low, sim_high)
+
+    # Step 4: build merge graph (TG-ADC v4.0: scipy linkage + text_guided_cut)
+    clusters, dendro_state = build_merge_graph(frame_sims, thresholds)
+
+    # Step 5: save dendrogram state for recovery
+    if needs_recovery:
+        cluster_of = torch.zeros(vis_count, dtype=torch.long, device=scores.device)
+        for c_idx, members in enumerate(clusters):
+            for v in members:
+                cluster_of[v] = c_idx
+        from .recovery import compute_per_cluster_attention
+        per_cluster_attn = compute_per_cluster_attention(
+            scores, cluster_of, len(clusters)
+        )
+
+        state.save_merge_state(
+            layer_idx,
+            vis_start=vis_start,
+            vis_count_orig=vis_count,
+            clusters=clusters,
+            per_cluster_attn=per_cluster_attn,
+            dendro_state=dendro_state,
+            vis_hidden=hs_vis.clone(),
+            vis_position_ids=position_ids[:, :, vis_start:vis_end].clone(),
+        )
+
+    # Step 6: merge tokens
+    result = merge_tokens_by_clustering(
+        hidden_states, vis_start, vis_count, clusters,
+        position_ids, position_embeddings, causal_mask, cache_position,
+    )
+
+    hidden_states = result["hidden_states"]
+    causal_mask = result["causal_mask"]
+    position_ids = result["position_ids"]
+    cache_position = result["cache_position"]
+    position_embeddings = result["position_embeddings"]
+    vis_count = result["vis_count"]
+
+    state.merge_stats[layer_idx] = {
+        "n_vis": result["n_vis"], "n_kept": result["n_kept"],
+        "n_pruned": result["n_pruned"],
+        "n_clusters": len(clusters),
+        "retention": result["n_kept"] / result["n_vis"] if result["n_vis"] > 0 else 1.0,
+    }
+
+    log.info(
+        f"  [L{layer_idx}] TG-ADC v4.0: {result['n_vis']} tokens → "
+        f"{len(clusters)} clusters → {result['n_kept']} merged "
+        f"(pruned {result['n_pruned']}, "
+        f"retention={result['n_kept']/result['n_vis']:.1%}, "
+        f"seq_len now {hidden_states.shape[1]})"
+    )
+
+    _last_merge_result = {
+        "hidden_states": hidden_states, "causal_mask": causal_mask,
+        "position_ids": position_ids, "cache_position": cache_position,
+        "position_embeddings": position_embeddings,
+        "vis_start": vis_start, "vis_count": vis_count,
+        "n_vis": result["n_vis"], "n_kept": result["n_kept"],
+        "n_pruned": result["n_pruned"],
+    }
+
+
+def _run_recovery(layer_idx, merge_layer_idx, saved_state,
+                  hidden_states, vis_start, vis_count,
+                  position_ids, position_embeddings, causal_mask, cache_position,
+                  decoder_layer, state):
+    """Dendrogram re-cut recovery: detect attention spike → re-cut → clone/reposition."""
+    global _last_recovery_result
+
+    from .prune import score_visual_tokens
+    from .recovery import (
+        compute_per_cluster_attention,
+        detect_attention_spike,
+        recover_by_dendrogram_recut,
+    )
+
+    # Step 1: re-score current visual tokens
+    scores, _, _ = score_visual_tokens(
+        hidden_states, vis_start, vis_count, decoder_layer
+    )
+
+    if scores is None or len(scores) <= 1:
+        _last_recovery_result = {
+            "hidden_states": hidden_states, "causal_mask": causal_mask,
+            "position_ids": position_ids, "cache_position": cache_position,
+            "position_embeddings": position_embeddings,
+            "vis_start": vis_start, "vis_count": vis_count,
+        }
+        return
+
+    # Step 2: aggregate to per-cluster attention
+    # Each current visual token corresponds to one pre-merge cluster
+    cluster_of = torch.arange(vis_count, dtype=torch.long, device=scores.device)
+    post_attn = compute_per_cluster_attention(scores, cluster_of, vis_count)
+
+    # Step 3: compare with saved pre-merge attention
+    pre_attn = saved_state.per_cluster_attn
+    if pre_attn is None or len(pre_attn) != vis_count:
+        _last_recovery_result = {
+            "hidden_states": hidden_states, "causal_mask": causal_mask,
+            "position_ids": position_ids, "cache_position": cache_position,
+            "position_embeddings": position_embeddings,
+            "vis_start": vis_start, "vis_count": vis_count,
+        }
+        return
+
+    # Step 4: detect attention spikes
+    overmerged = detect_attention_spike(
+        pre_attn, post_attn, spike_ratio=ATTENTION_SPIKE_RATIO
+    )
+
+    if not overmerged:
+        log.info(
+            f"  [L{layer_idx}] Recovery check: 0/{vis_count} over-merged "
+            f"(max spike={float((post_attn/(pre_attn+1e-8)).max()):.2f}x)"
+        )
+        _last_recovery_result = {
+            "hidden_states": hidden_states, "causal_mask": causal_mask,
+            "position_ids": position_ids, "cache_position": cache_position,
+            "position_embeddings": position_embeddings,
+            "vis_start": vis_start, "vis_count": vis_count,
+        }
+        return
+
+    log.info(
+        f"  [L{layer_idx}] Recovery TRIGGERED: {len(overmerged)}/{vis_count} clusters "
+        f"over-merged → re-cutting dendrogram"
+    )
+
+    # Step 5: re-cut dendrogram and clone/reposition
+    result = recover_by_dendrogram_recut(
+        hidden_states, vis_start, vis_count, overmerged,
+        saved_state.dendro_state,
+        saved_state.clusters,
+        saved_state.vis_position_ids,
+        position_ids, position_embeddings,
+        causal_mask, cache_position,
+    )
+
+    delta = result.get("delta_tokens", 0)
+    log.info(
+        f"  [L{layer_idx}] Recovery result: {vis_count}→{result['vis_count']} tokens "
+        f"(+{delta}), over-merged={len(overmerged)}"
+    )
+
+    state.merge_stats[f"recovery_L{layer_idx}"] = {
+        "n_overmerged": len(overmerged),
+        "delta_tokens": delta,
+        "vis_before": vis_count,
+        "vis_after": result["vis_count"],
+    }
+
+    _last_recovery_result = result
+
+
 # ─── Global patch state ───
 
 _patched = False
@@ -248,12 +429,7 @@ _orig_model_forward = None
 
 
 def apply_star_patches(model):
-    """Wrap model.model.forward with STAR pruning logic.
-
-    Replaces the per-layer hooks with a single model-level wrapper that
-    actually deletes visual tokens between merge layers, reducing sequence
-    length and yielding real FLOPs savings.
-    """
+    """Wrap model.model.forward with STAR v4.0 (single-pass TG-ADC + dendrogram recovery)."""
     global _patched, _orig_model_forward
 
     if _patched:
@@ -264,20 +440,24 @@ def apply_star_patches(model):
     star_config = {
         "merge_schedule": MERGE_SCHEDULE,
         "recovery_layer": RECOVERY_LAYER,
+        "recovery_layer_2": RECOVERY_LAYER_2,
         "tasc_threshold": TASC_THRESHOLD,
         "recovery_blend_alpha": RECOVERY_BLEND_ALPHA,
+        "attn_spike_ratio": ATTENTION_SPIKE_RATIO,
     }
 
     wrapped = _make_star_model_forward(_orig_model_forward, model.model.layers, star_config)
     model.model.forward = wrapped.__get__(model.model)
 
-    log.info("STAR patches applied (model-level forward wrapper).")
+    log.info("STAR v4.0 patches applied (single-pass TG-ADC + Dendrogram Recovery).")
     for layer_idx, cfg in MERGE_SCHEDULE.items():
         log.info(
-            f"  L{layer_idx}: prune θ={cfg['theta']:.2f}, "
-            f"zone={cfg['zone']}, recovery={cfg['needs_recovery']}"
+            f"  L{layer_idx}: TG-ADC v4.0 merge, sim_low={cfg['sim_low']:.2f}, "
+            f"sim_high={cfg['sim_high']:.2f}, "
+            f"zone={cfg['zone']}, recovery={cfg.get('needs_recovery', False)}"
         )
-    log.info(f"  L{RECOVERY_LAYER}: recovery check (TASC threshold={TASC_THRESHOLD})")
+    log.info(f"  Recovery: L{RECOVERY_LAYER} (check L5), L{RECOVERY_LAYER_2} (check L18)")
+    log.info(f"  Target cumulative retention: ~20%")
 
     _patched = True
 

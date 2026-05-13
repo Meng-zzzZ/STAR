@@ -10,8 +10,8 @@ log = logging.getLogger("STAR_MERGE")
 
 def load_model_and_data(n_samples: int = None):
     """Load video-SALMONN2+ model and test data. Same config as experiments.py."""
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HF_HUB_OFFLINE"] = "0"
+    os.environ["TRANSFORMERS_OFFLINE"] = "0"
 
     PROJECT_ROOT = "/root/autodl-tmp/video-SALMONN-2/video-SALMONN-2"
     CHECKPOINT_ROOT = os.path.join(PROJECT_ROOT, "checkpoints")
@@ -32,14 +32,14 @@ def load_model_and_data(n_samples: int = None):
     modeling_qwen2_5_vl.Qwen2RMSNorm = LigerRMSNorm
     modeling_qwen2_5_vl.Qwen2MLP = LigerSwiGLUMLP
 
-    MODEL_PATH = os.path.join(CHECKPOINT_ROOT, "video_SALMONN2plus_7B_audioAlign")
+    MODEL_PATH = os.path.join(CHECKPOINT_ROOT, "video_SALMONN2_plus_7B_full")
     PREPROCESSOR_PATH = os.path.join(CHECKPOINT_ROOT, "Qwen2.5-VL-7B-Instruct")
-    DATA_DIR = "/root/autodl-tmp/VideoLLaMA2/data/video-SALMONN_2_testset"
+    DATA_DIR = "/root/autodl-tmp/video-SALMONN-2/data"
 
     data_args = DataArguments()
-    data_args.video_max_frames = 768
-    data_args.video_min_frames = 16
-    data_args.base_interval = 0.1
+    data_args.video_max_frames = 128
+    data_args.video_min_frames = 64
+    data_args.base_interval = 0.2
     data_args.max_pixels = 61250
     data_args.video_max_frame_pixels = 61250
     data_args.run_test = True

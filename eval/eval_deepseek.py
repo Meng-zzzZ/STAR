@@ -105,7 +105,7 @@ def gpt_caption(ref, pred, summarize_prompt_system=None, summarize_prompt=None):
 res_file = "/root/autodl-tmp/video-SALMONN-2/eval/salmonn2_bench_results.json"
 output_json = "/root/autodl-tmp/video-SALMONN-2/eval/salmonn2_bench_eval_deepseek_reasoner.json"
 
-events_file = "video_salmonn2_test.json"
+events_file = "/root/autodl-tmp/video-SALMONN-2/data/video_salmonn2_test.json"
 
 with open(res_file, 'r') as fp:
     res_data = json.load(fp)
@@ -126,6 +126,8 @@ for item in res_data:
         map_dic[match_key]["events"] = events
 
 res_data = list(map_dic.values())
+# Only keep items that actually have predictions (res_data may be a subset)
+res_data = [item for item in res_data if "pred" in item]
 print(f"Total samples: {len(res_data)}")
 
 def reduce_repeated_words(text):
@@ -167,16 +169,13 @@ def parse_response(res, n_events):
         # Try to fix: set Missed = n_events - Correct - Incorrect
         result["Missed"] = max(0, n_events - result["Correct"] - result["Incorrect"])
 
-    # Extract event lists
+    # Extract event lists (store under "X Events" key to not overwrite counts)
     for key in ["Correct Events", "Missed Events", "Incorrect Events", "Hallucination Events"]:
-        short_key = key.replace(" Events", "")
         try:
-            # Find the list between brackets
             pattern = f'"{key}"\\s*:\\s*\\['
             match = re.search(pattern, res)
             if match:
                 start = match.end()
-                # Find matching closing bracket
                 depth = 1
                 end = start
                 while depth > 0 and end < len(res):
@@ -187,13 +186,13 @@ def parse_response(res, n_events):
                     end += 1
                 list_str = res[start-1:end]
                 try:
-                    result[short_key] = json.loads(list_str)
+                    result[key] = json.loads(list_str)
                 except:
-                    result[short_key] = ast.literal_eval(list_str)
+                    result[key] = ast.literal_eval(list_str)
             else:
-                result[short_key] = []
+                result[key] = []
         except:
-            result[short_key] = []
+            result[key] = []
 
     return result
 
@@ -217,10 +216,10 @@ def gpt_extract(item):
         item["Missed"] = parsed["Missed"]
         item["Incorrect"] = parsed["Incorrect"]
         item["Hallucination"] = parsed["Hallucination"]
-        item["Correct Event"] = parsed.get("Correct", [])
-        item["Missed Event"] = parsed.get("Missed", [])
-        item["Incorrect Event"] = parsed.get("Incorrect", [])
-        item["Hallucination Event"] = parsed.get("Hallucination", [])
+        item["Correct Event"] = parsed.get("Correct Events", [])
+        item["Missed Event"] = parsed.get("Missed Events", [])
+        item["Incorrect Event"] = parsed.get("Incorrect Events", [])
+        item["Hallucination Event"] = parsed.get("Hallucination Events", [])
         item["_raw_response"] = res[:500]
 
         return item

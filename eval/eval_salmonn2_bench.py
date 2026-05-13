@@ -6,8 +6,8 @@ import argparse
 import logging
 from datetime import datetime
 
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_HUB_OFFLINE"] = "0"
+os.environ["TRANSFORMERS_OFFLINE"] = "0"
 
 PROJECT_ROOT = "/root/autodl-tmp/video-SALMONN-2/video-SALMONN-2"
 CHECKPOINT_ROOT = os.path.join(PROJECT_ROOT, "checkpoints")
@@ -31,17 +31,17 @@ modeling_qwen2_5_vl.apply_multimodal_rotary_pos_emb = liger_multimodal_rotary_po
 modeling_qwen2_5_vl.Qwen2RMSNorm = LigerRMSNorm
 modeling_qwen2_5_vl.Qwen2MLP = LigerSwiGLUMLP
 
-MODEL_PATH = os.path.join(CHECKPOINT_ROOT, "video_SALMONN2plus_7B_audioAlign")
+MODEL_PATH = os.path.join(CHECKPOINT_ROOT, "video_SALMONN2_plus_7B_full")
 PREPROCESSOR_PATH = os.path.join(CHECKPOINT_ROOT, "Qwen2.5-VL-7B-Instruct")
-DATA_DIR = "/root/autodl-tmp/VideoLLaMA2/data/video-SALMONN_2_testset"
+DATA_DIR = "/root/autodl-tmp/video-SALMONN-2/data"
 VIDEO_DIR = os.path.join(DATA_DIR, "video")
 
 
 def load_model():
     data_args = DataArguments()
-    data_args.video_max_frames = 768
-    data_args.video_min_frames = 16
-    data_args.base_interval = 0.1
+    data_args.video_max_frames = 128
+    data_args.video_min_frames = 64
+    data_args.base_interval = 0.2
     data_args.max_pixels = 61250
     data_args.video_max_frame_pixels = 61250
     data_args.run_test = True
@@ -90,7 +90,7 @@ def run_inference(model, tokenizer, dataset, video_path, prompt, use_audio=True)
               if isinstance(v, torch.Tensor)}
 
     with torch.no_grad():
-        outputs = model.generate(**inputs, max_new_tokens=4096, do_sample=False)
+        outputs = model.generate(**inputs, max_new_tokens=1024, do_sample=False, top_p=0.9)
 
     output_trimmed = outputs[0, len(inputs["input_ids"][0]):]
     return tokenizer.decode(output_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)

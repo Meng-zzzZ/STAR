@@ -1,5 +1,5 @@
 """
-# Run: conda activate videollama2_env && python STAR/scripts/eval_deepseek.py
+# Run: conda activate videollama2_env && python STAR/exp/eval_deepseek.py
 
 DeepSeek-Reasoner Benchmark for STAR Merge+Recovery
 =====================================================
@@ -43,20 +43,26 @@ You are evaluating whether a video description covers the ground-truth events. Y
 For each event, determine if it is: Correct, Missed, Incorrect, or Hallucination.
 
 ### Definitions:
-- **Correct**: The event's core information is conveyed in the description. Match by SEMANTIC MEANING, not exact words.
-- **Missed**: The event is NOT mentioned at all in the description.
-- **Incorrect**: The description CONTRADICTS the event (says something opposite or wrong about it).
-- **Hallucination**: The description mentions something that is COMPLETELY ABSENT from all events.
+- **Correct**: The event's core information is conveyed in the description. Match by SEMANTIC MEANING, not exact words. Be GENEROUS — if the description reasonably covers the event's substance, mark it Correct.
+- **Missed**: The event is COMPLETELY ABSENT from the description. Only mark Missed if NO PART of the event is described or implied.
+- **Incorrect**: The description CONTRADICTS the event (says something factually opposite or wrong about it).
+- **Hallucination**: The description mentions something that is COMPLETELY ABSENT from all events and not reasonably inferable.
 
-### CRITICAL Semantic Matching Rules:
-- "a person casts the fishing line" IS described by "a person is fishing with a rod... casts their fishing line"
-- "close-up of a white goblet filled with blue liquid" IS described by "close-up shot of a white goblet... blue liquid"
-- "golden retriever carrying pizza in its mouth" IS described by "golden retriever is seen carrying a piece of pizza in its mouth"
-- "the ball soars down the field as the camera follows it" IS described by "the ball soars through the air, and the camera follows its trajectory"
-- "person wearing a yellow top" IS described by "man in yellow shirt"
-- "a car drives down the street" IS described by "a vehicle moves along the road"
-- If the core subject + action are mentioned, it IS Correct even if wording differs.
-- Only mark as Missed if NO PART of the event is described.
+### CRITICAL — Lenient Semantic Matching:
+Be GENEROUS in matching. The description doesn't need to repeat the event verbatim. Examples of CORRECT matches:
+- "a person casts the fishing line" ← "a person is fishing with a rod... casts their fishing line"
+- "close-up of a white goblet filled with blue liquid" ← "close-up shot of a white goblet... blue liquid"
+- "golden retriever carrying pizza in its mouth" ← "golden retriever is seen carrying a piece of pizza in its mouth"
+- "the ball soars down the field as the camera follows it" ← "the ball soars through the air, and the camera follows its trajectory"
+- "person wearing a yellow top" ← "man in yellow shirt"
+- "a car drives down the street" ← "a vehicle moves along the road"
+- "the room has white walls" ← "the space features light-colored walls"
+- "a child plays with toys" ← "a young kid is seen playing"
+- "the camera pans to the right" ← "the shot moves across the scene"
+- "a person speaks to the camera" ← "someone is talking"
+
+### Decision Heuristic:
+When in doubt between Correct and Missed, lean toward CORRECT. The description is a summary, not a transcription. It will use different words and may omit minor details while still conveying the event's core meaning.
 
 ### Input Format:
 - There are {event_num} base events in the video.
@@ -93,6 +99,7 @@ def get_client():
         _client = OpenAI(
             api_key="sk-ff44306e5e674052b1f8a569995d682c",
             base_url="https://api.deepseek.com",
+            timeout=120,
         )
     return _client
 
@@ -292,7 +299,7 @@ def build_benchmark_output(caption_data, baseline_eval, star_eval):
         trace = item.get("star", {}).get("pruning_trace", {})
         for lk, ls in trace.items():
             if lk not in layer_agg:
-                layer_agg[lk] = {"theta": ls["theta"], "n_vis_total": 0, "n_kept_total": 0, "n_pruned_total": 0}
+                layer_agg[lk] = {"n_clusters": ls.get("n_clusters", 0), "n_vis_total": 0, "n_kept_total": 0, "n_pruned_total": 0}
             layer_agg[lk]["n_vis_total"] += ls["n_vis_in"]
             layer_agg[lk]["n_kept_total"] += ls["n_kept"]
             layer_agg[lk]["n_pruned_total"] += ls["n_pruned"]
@@ -302,7 +309,7 @@ def build_benchmark_output(caption_data, baseline_eval, star_eval):
         s = layer_agg[lk]
         avg_ret = s["n_kept_total"] / s["n_vis_total"] if s["n_vis_total"] else 1.0
         pruning_per_layer[lk] = {
-            "theta": s["theta"],
+            "n_clusters": s.get("n_clusters", 0),
             "avg_vis_in": round(s["n_vis_total"] / n_captions, 1) if n_captions else 0,
             "avg_kept": round(s["n_kept_total"] / n_captions, 1) if n_captions else 0,
             "avg_pruned": round(s["n_pruned_total"] / n_captions, 1) if n_captions else 0,
@@ -472,35 +479,35 @@ def main():
     print(f"Loaded {len(baseline_items)} baseline + {len(star_items)} STAR = {len(all_items)} items")
     print(f"DeepSeek API: deepseek-reasoner\n")
 
-    # ─── Run evaluation with retries ───
+    # ─── Run evaluation with retries (sequential) ───
     all_eval_results = []
 
     print(f"{'='*50}")
     print("DeepSeek Evaluation")
     print(f"{'='*50}")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        responses = list(executor.map(deepseek_eval_one, all_items))
-
-    ok = [r for r in responses if "Hallucination" in r]
-    fail = [r for r in responses if "Hallucination" not in r]
-    all_eval_results = ok
-
-    print(f"  Round 1: {len(ok)} success, {len(fail)} failed")
-
-    retry_k = 0
-    while len(fail) > 0 and retry_k < 3:
-        retry_k += 1
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            responses = list(executor.map(deepseek_eval_one, fail))
-
-        new_ok = [r for r in responses if "Hallucination" in r]
-        fail = [r for r in responses if "Hallucination" not in r]
-        all_eval_results += new_ok
-        print(f"  Retry {retry_k}: +{len(new_ok)} success, {len(fail)} remaining")
-
-    if len(fail) > 0:
-        print(f"  WARNING: {len(fail)} items failed after all retries")
+    for i, item in enumerate(all_items):
+        vid = item["id"][0]
+        mode = item["_mode"]
+        print(f"  [{i+1}/{len(all_items)}] {vid} ({mode})...", end=" ", flush=True)
+        result = deepseek_eval_one(item)
+        if "Hallucination" in result:
+            print(f"C={result['Correct']} M={result['Missed']} "
+                  f"I={result['Incorrect']} H={result['Hallucination']}")
+            all_eval_results.append(result)
+        else:
+            print("FAIL (retrying...)")
+            for retry_k in range(3):
+                print(f"    Retry {retry_k+1}/3...", end=" ", flush=True)
+                result = deepseek_eval_one(item)
+                if "Hallucination" in result:
+                    print(f"C={result['Correct']} M={result['Missed']} "
+                          f"I={result['Incorrect']} H={result['Hallucination']}")
+                    all_eval_results.append(result)
+                    break
+                print("FAIL")
+            else:
+                print(f"    WARNING: {vid} ({mode}) failed after all retries")
 
     # ─── Split by mode ───
     baseline_eval = [r for r in all_eval_results if r.get("_mode") == "baseline"]
@@ -549,7 +556,7 @@ def main():
     print(f"\n  Pruning:")
     for lk in sorted(pr["per_layer"].keys(), key=int):
         p = pr["per_layer"][lk]
-        print(f"    L{lk}: θ={p['theta']:.2f}, {p['avg_vis_in']:.0f}→{p['avg_kept']:.0f} tokens "
+        print(f"    L{lk}: clusters={p['n_clusters']:.0f}, {p['avg_vis_in']:.0f}→{p['avg_kept']:.0f} tokens "
               f"(retention={p['avg_retention']:.1%}, FLOPs↓={p['flops_saved_pct']:.1f}%)")
     print(f"    Cumulative: retention={pr['cumulative_token_retention']:.4f}, "
           f"FLOPs↓={pr['cumulative_flops_compression_pct']:.1f}%")

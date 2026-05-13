@@ -2,6 +2,10 @@
 
 everything is working on a conda env called videollama2_env
 
+## CRITICAL: Destructive Operations
+
+**NEVER run `rm -rf` on directories under `/root/autodl-tmp/` without explicit per-directory confirmation from the user.** Do not batch-delete directories you assume are "reference clones" — these repos contain user-written custom code, training scripts, and downloaded datasets (hundreds of GB). Always list each directory individually and ask before deleting any of them.
+
 ## Script Launch Commands
 
 Every Python script must have a launch command comment in its header (line 1-3). Format:
