@@ -1,4 +1,4 @@
-# STAR v4.0 仅合并评估结果（5 样本，无恢复机制）
+#  仅合并评估结果
 
 **日期**：2026-05-13  
 **配置**：merge-only，RECOVERY_LAYER=100（禁用），RECOVERY_LAYER_2=101（禁用）  
